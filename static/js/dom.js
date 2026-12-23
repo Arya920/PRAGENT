@@ -1,0 +1,125 @@
+// Safe DOM helpers. All dynamic text goes through textContent / text nodes; never innerHTML.
+
+export function h(tag, props, ...children) {
+  const el = document.createElement(tag);
+  for (const [key, value] of Object.entries(props || {})) {
+    if (value === null || value === undefined || value === false) continue;
+    if (key === "class") el.className = value;
+    else if (key === "text") el.textContent = String(value);
+    else if (key === "dataset") Object.assign(el.dataset, value);
+    else if (key.startsWith("on") && typeof value === "function") el.addEventListener(key.slice(2).toLowerCase(), value);
+    else if (key === "value") el.value = value;
+    else if (value === true) el.setAttribute(key, "");
+    else el.setAttribute(key, String(value));
+  }
+  append(el, children);
+  return el;
+}
+
+export function append(el, children) {
+  for (const child of [children].flat(Infinity)) {
+    if (child === null || child === undefined || child === false) continue;
+    el.append(child instanceof Node ? child : document.createTextNode(String(child)));
+  }
+  return el;
+}
+
+export function clear(el) {
+  while (el.firstChild) el.removeChild(el.firstChild);
+  return el;
+}
+
+export function replace(el, ...children) {
+  clear(el);
+  return append(el, children);
+}
+
+// Only allow links to GitHub web pages from API data.
+export function safeGithubUrl(url) {
+  return typeof url === "string" && /^https:\/\/github\.com\//.test(url) ? url : null;
+}
+
+export function extLink(url, text, cls) {
+  const safe = safeGithubUrl(url);
+  if (!safe) return h("span", { class: cls }, text);
+  return h("a", { href: safe, target: "_blank", rel: "noopener noreferrer", class: cls }, text);
+}
+
+export function badge(text, kind = "", title) {
+  return h("span", { class: `badge ${kind}`.trim(), title }, text);
+}
+
+export function loading(text = "Loading…") {
+  return h("div", { class: "loading", role: "status" }, h("span", { class: "spinner", "aria-hidden": "true" }), text);
+}
+
+export function emptyState(title, text, ...extra) {
+  return h("div", { class: "empty" }, h("h3", { text: title }), text ? h("p", { text }) : null, ...extra);
+}
+
+export function alertBox(kind, title, ...body) {
+  return h("div", { class: `alert ${kind}`, role: kind === "bad" ? "alert" : null },
+    h("div", { class: "alert-body" }, title ? h("strong", { text: title }) : null, ...body));
+}
+
+export function errorBox(err, retry) {
+  const message = (err && err.message) || String(err);
+  return alertBox("bad", "Something went wrong", h("span", { text: message }),
+    retry ? h("div", {}, h("button", { class: "btn secondary sm", type: "button", onclick: retry }, "Try again")) : null);
+}
+
+export function shortSha(sha) {
+  return (sha || "").slice(0, 7);
+}
+
+export function relTime(iso) {
+  if (!iso) return "unknown";
+  const then = new Date(iso);
+  if (Number.isNaN(then.getTime())) return "unknown";
+  const secs = Math.round((Date.now() - then.getTime()) / 1000);
+  const abs = Math.abs(secs);
+  const units = [[60, "second"], [3600, "minute"], [86400, "hour"], [2592000, "day"], [31536000, "month"], [Infinity, "year"]];
+  const divisors = { second: 1, minute: 60, hour: 3600, day: 86400, month: 2592000, year: 31536000 };
+  for (const [limit, unit] of units) {
+    if (abs < limit) {
+      const n = Math.max(1, Math.floor(abs / divisors[unit]));
+      return secs >= 0 ? `${n} ${unit}${n === 1 ? "" : "s"} ago` : `in ${n} ${unit}${n === 1 ? "" : "s"}`;
+    }
+  }
+  return then.toLocaleDateString();
+}
+
+export function fullTime(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? "" : d.toLocaleString();
+}
+
+export function fmtNum(n) {
+  return (Number(n) || 0).toLocaleString();
+}
+
+let toastTimer = null;
+export function toast(text) {
+  document.querySelectorAll(".toast").forEach((t) => t.remove());
+  const el = h("div", { class: "toast", role: "status" }, text);
+  document.body.append(el);
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.remove(), 2600);
+}
+
+export async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const area = h("textarea", { "aria-hidden": "true", class: "sr-only" });
+    area.value = text;
+    document.body.append(area);
+    area.select();
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch { ok = false; }
+    area.remove();
+    return ok;
+  }
+}

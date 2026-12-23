@@ -1,0 +1,7 @@
+flask>=3.0
+requests>=2.31
+pyyaml>=6.0.1
+python-dotenv>=1.0
+pytest>=8.0
+# Uses the OS certificate store so HTTPS works behind TLS-inspecting proxies (Zscaler etc.).
+truststore>=0.9; python_version >= "3.10"

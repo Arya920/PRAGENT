@@ -1,0 +1,23 @@
+# Golden set for `python -m pragent.eval` (spec section 11).
+# expected_findings lists rule ids that a correct review must report; anything else verified is a false positive.
+# A case without `pr` (or with `skip`) is listed in the report but not run.
+cases:
+  - name: bad delete route
+    repo: Arya920/ticketdesk
+    pr: 1
+    expected_findings: [SEC-003, API-002, OBS-001, TEST-001]
+    expected_clean: false
+    note: The trailing-newline-only change at the end of backend/app.py must not produce a finding.
+
+  - name: correct delete route
+    repo: Arya920/ticketdesk
+    pr: 2
+    expected_findings: []
+    expected_clean: true
+
+  - name: sloppy count route
+    repo: Arya920/ticketdesk
+    pr: null
+    expected_findings: [API-001, TEST-001]
+    expected_clean: false
+    skip: Not created in the sample repository yet. Open the PR, then put its number in `pr`.
