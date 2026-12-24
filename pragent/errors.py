@@ -5,21 +5,29 @@ from __future__ import annotations
 from typing import Any, Dict, List, Tuple
 
 _KEYS = "Add or fix the key in .env on this computer and restart PRAgent."
-_MODELS = "Open AI models in the sidebar and press Test all models to see which models work on your account."
+_MODELS = ("Open AI models in the sidebar and press Test all models (or Find working models) to see which models "
+           "work on your account.")
 
 CATALOG: Dict[str, Tuple[str, str, List[str]]] = {
     "llm_model_unavailable": ("AI model not available",
                               "The provider says this model is not available on your account.",
                               [_MODELS, "Replace the model in pragent/llm_provider.py (or LLM_MASTER / LLM_WORKERS)."]),
+    "llm_policy_blocked": ("Blocked by your provider settings",
+                           "The provider refused the model because of a privacy or data setting on your account.",
+                           ["On OpenRouter: open openrouter.ai/settings/privacy, allow the free model endpoints "
+                            "(model training / data policy), save, then press Test all models.", _MODELS]),
     "llm_rate_limited": ("AI models are busy",
                          "The free-tier rate limit was reached on every model that could take the request.",
                          ["Wait a minute, then press Run again.",
-                          "Add a key for another provider (NVIDIA, Groq or OpenRouter) so PRAgent can switch."]),
+                          "Add a key for another provider (Groq, NVIDIA, OpenRouter or SambaNova) so PRAgent can "
+                          "switch."]),
     "llm_quota": ("Free AI credits used up", "The provider says the account has no credit or quota left.",
                   ["Use another provider's key, or wait for the free quota to reset."]),
     "llm_auth": ("AI key rejected", "The provider rejected the API key.", [_KEYS]),
     "llm_timeout": ("The AI model took too long", "The model did not answer in time.",
-                    ["Press Run again; PRAgent will try another model if this one stays slow."]),
+                    ["Press Run again; PRAgent will try another model if this one stays slow.",
+                     "A model that often does not start answering is queued at the provider: move it lower in "
+                     "pragent/llm_provider.py."]),
     "llm_server_error": ("The AI provider had a problem", "The provider returned a server error.",
                          ["Press Run again in a minute."]),
     "llm_unreachable": ("Can't reach the AI provider", "The network connection to the provider failed.",
@@ -35,7 +43,8 @@ CATALOG: Dict[str, Tuple[str, str, List[str]]] = {
     "llm_unavailable": ("No AI model could answer", "Every configured model failed or is unavailable right now.",
                         [_MODELS, "Press Run again in a minute."]),
     "no_llm": ("AI is not set up", "No AI model has an API key, so only the owner's automatic checks ran.",
-               ["Add NVIDIA_API_KEY, GROQ_API_KEY or OPENROUTER_API_KEY to .env and restart PRAgent."]),
+               ["Add GROQ_API_KEY, NVIDIA_API_KEY, OPENROUTER_API_KEY or SAMBA_NOVA_API_KEY to .env and restart "
+                "PRAgent."]),
     "review_deadline": ("The review took too long", "The review hit its time limit before every rule was checked.",
                         ["Press Run again: finished checks are cached, so the next run is faster."]),
     "cancelled": ("Review cancelled", "You stopped this review.", ["Press Run review to start again."]),

@@ -63,6 +63,7 @@ GITHUB_TOKEN=your_github_token_here
 NVIDIA_API_KEY=your_nvidia_api_key_here
 GROQ_API_KEY=your_groq_api_key_here
 OPENROUTER_API_KEY=your_openrouter_api_key_here
+SAMBA_NOVA_API_KEY=your_sambanova_api_key_here
 LLM_MASTER=
 LLM_WORKERS=
 TRACEAI_ENABLED=false
@@ -73,9 +74,10 @@ Then replace the placeholders you need. A value that still starts with `your_` c
 
 | Variable | Needed? | Where to get it |
 | --- | --- | --- |
-| `NVIDIA_API_KEY` | At least one of the three AI keys | https://build.nvidia.com: sign in, open any model, then **Get API Key** (starts with `nvapi-`). Free. |
-| `GROQ_API_KEY` | Recommended | https://console.groq.com (free tier). |
-| `OPENROUTER_API_KEY` | Recommended | https://openrouter.ai (models ending in `:free` cost nothing). |
+| `GROQ_API_KEY` | At least one of the AI keys | https://console.groq.com (free tier). Fast and reliable; first in the default lists. |
+| `NVIDIA_API_KEY` | Recommended | https://build.nvidia.com: sign in, open any model, then **Get API Key** (starts with `nvapi-`). Free. |
+| `OPENROUTER_API_KEY` | Recommended | https://openrouter.ai (models ending in `:free` cost nothing). **Also open https://openrouter.ai/settings/privacy and allow the free model endpoints**, otherwise every `:free` model answers *404 No endpoints found matching your data policy*. |
+| `SAMBA_NOVA_API_KEY` | Optional | https://cloud.sambanova.ai (free tier: only `gpt-oss-120b` and `gemma-4-31B-it`, 20 requests per minute and **20 requests per day** per model, so it is kept last as a reserve). |
 | `GITHUB_TOKEN` | Optional | A shortcut for the sign-in page (tick *Use the GitHub token from the .env file*). Normally you paste your token on the sign-in page instead; see section 4. |
 | `LLM_MASTER`, `LLM_WORKERS` | Optional | Replace the model lists in `pragent/llm_provider.py` without editing code: comma-separated `provider:model-id` entries (see section 3). |
 | `LLM_MAX_PARALLEL` | Optional | How many worker models check rules at the same time (1 to 8; default 3). |
@@ -94,12 +96,12 @@ Restart the app after editing `.env`.
 PRAgent uses a small team of models. Pick them in [`pragent/llm_provider.py`](pragent/llm_provider.py):
 
 ```python
-MASTER = ["nvidia:moonshotai/kimi-k3.1-pro", "groq:openai/gpt-oss-120b", ...]   # the lead model, in failover order
-WORKERS = ["nvidia:qwen/qwen4-35b-a3b", "nvidia:z-ai/glm-5.3-flash", ...]      # rule checkers, in failover order
+MASTER = ["groq:openai/gpt-oss-120b", "nvidia:nvidia/nemotron-3-ultra-550b-a55b", ...]   # lead model, failover order
+WORKERS = ["groq:openai/gpt-oss-20b", "nvidia:nvidia/nemotron-3-ultra-550b-a55b", ...]   # rule checkers, failover order
 MAX_PARALLEL_WORKERS = 3   # worker models checking rules at the same time
 ```
 
-- Each entry is `provider:model-id`. The providers (`nvidia`, `groq`, `openrouter`, `ollama`) are defined
+- Each entry is `provider:model-id`. The providers (`groq`, `nvidia`, `openrouter`, `sambanova`, `ollama`) are defined
   in `PROVIDERS` in the same file: OpenAI-compatible base URL, the `.env` variable with the key, and
   free-tier guard rails (`rpm`, `tpm`, `input_tokens_per_call`, and `limit_scope`, which says whether the
   limit is per account or per model). Any other OpenAI-compatible provider can be added there.
@@ -111,21 +113,32 @@ MAX_PARALLEL_WORKERS = 3   # worker models checking rules at the same time
 - To change the lists without editing code, set `LLM_MASTER` / `LLM_WORKERS` in `.env`, for example
   `LLM_WORKERS=groq:openai/gpt-oss-20b,openrouter:qwen/qwen3-coder:free`.
 
-**Check which models work on your account.** Open **AI models** in the sidebar and press **Test all
-models**. Each model gets one tiny request and the table shows *Working* or *Unavailable*, with the reason
-in plain English. When a provider says a model does not exist for your key, the page lists the model IDs
-that key *can* use (click one to copy it) so you can fix the list. The sidebar line *AI: N models ready*
-links to this page and turns amber or red when some or all models are not usable.
+**Check which models work on your account.** Open **AI models** in the sidebar:
 
-> The NVIDIA IDs in the default lists were checked against NVIDIA's public catalog, but a listed model is
-> not always enabled for every account. The Groq and OpenRouter IDs were not verified, because those
-> providers are blocked on the network where PRAgent was built. Run **Test all models** once on your
-> machine and adjust the lists.
+- **Test all models** sends each configured model one tiny request. The table shows *Works*, *Slow* (it
+  answered, but took a while to start) or the provider's own reason in plain English, for example
+  *did not start answering within 40 seconds* (the provider is queuing the model), *blocked by your
+  openrouter account settings* (privacy setting, see above), *not available for this account (HTTP 404)*
+  or *Could not connect to … within 10 seconds* (a firewall or proxy). When a model ID does not exist for
+  your key, the page lists IDs that key *can* use (click one to copy it).
+- **Find working models** does the work for you: for every provider with a key it downloads the model
+  catalog, picks the most promising chat models (plus the ones in your lists), tries each once, and shows
+  ready-to-paste `LLM_MASTER=` / `LLM_WORKERS=` lines built from the models that answered (fastest first,
+  SambaNova last). Press **Copy lines**, paste them into `.env`, and restart PRAgent. It takes up to about
+  a minute.
 
-**Why NVIDIA is first:** it is free, it hosts large models with a generous rate limit, and `api.groq.com`
-is blocked by the Zscaler proxy on the build network. The Groq free tier (about 8K tokens per minute) is
-fast but tight for big PRs, and the OpenRouter `:free` models are rate-limited, which is why they come
-later in the failover order. PRAgent paces each provider with its guard rails and waits out short rate
+The sidebar line *AI: N models ready* links to this page and turns amber or red when some or all models
+are not usable.
+
+> The NVIDIA and SambaNova IDs in the default lists were checked against their public catalogs, but a
+> listed model is not always enabled for every account, and NVIDIA sometimes queues a model for minutes.
+> The Groq and OpenRouter IDs could not be checked on the build network. Run **Find working models** once
+> on your machine.
+
+**Default order:** Groq comes first because it starts answering in about a second; its free tier (about
+8K tokens per minute) is tight for big PRs, so prompts sent to it are smaller. NVIDIA hosts large models
+for free but can be slow to start; OpenRouter `:free` models are rate-limited; SambaNova allows only 20
+requests a day per model. PRAgent paces each provider with its guard rails and waits out short rate
 limits automatically.
 
 ## 4. Run
@@ -221,10 +234,13 @@ A review is a small team of agents working through five steps. Every step is rec
 - on HTTP 429, retries the same model only when the provider asks for a short pause (10 seconds or
   less); otherwise it moves straight to the next model and remembers when the busy one is free again.
   When every model is busy, the pool waits for the first one to free up, up to 90 seconds in total;
-- gives each call 120 seconds, and the whole review 10 minutes;
-- moves on at once when a model is *not available for this account* (HTTP 404) and skips that model for
-  the next hour; a rejected key or exhausted quota skips the whole provider for an hour; two timeouts or
-  bad answers in a row rest a model for 90 seconds;
+- streams every answer: a model that has not sent its first word within 45 seconds is treated as
+  queued and skipped at once (instead of waiting the full timeout); once it has started, it gets up to
+  120 seconds in total. The whole review gets 10 minutes;
+- moves on at once when a model is *not available for this account* (HTTP 404) or *blocked by your
+  provider settings* (OpenRouter privacy) and skips that model for the next hour; a rejected key or
+  exhausted quota skips the whole provider for an hour; two timeouts or bad answers in a row rest a model
+  for 90 seconds;
 - shares this health record across reviews, so one review's discoveries help the next. **Test all
   models** resets it.
 
@@ -241,17 +257,20 @@ Errors are shown in plain English with what to do next. The raw provider message
   busy*, *AI model not available*, *The review took too long*). Press **Run again**.
 - **The whole review stopped** (for example, GitHub rejected the token, or you pressed Cancel): a card
   shows what happened, the steps that finished, what you can do, and a button to start again.
-- **Model problems**: open **AI models** → **Test all models**. *AI model not available* means the model
-  ID is wrong or not enabled for your key: replace it with one of the suggested IDs. *AI key rejected*
-  means the key in `.env` is wrong. *Free AI credits used up* means use another provider.
+- **Model problems**: open **AI models** → **Test all models**, then **Find working models**. *AI model
+  not available* means the model ID is wrong or not enabled for your key. *Blocked by your provider
+  settings* means OpenRouter's privacy setting rejects free models. *AI key rejected* means the key in
+  `.env` is wrong. *Free AI credits used up* means use another provider.
 
 The most common causes:
 
 | You see | Meaning | What to do |
 | --- | --- | --- |
-| AI model not available | The provider does not offer this model ID to your key (HTTP 404). | Test all models; pick one of the suggested IDs. |
+| AI model not available | The provider does not offer this model ID to your key (HTTP 404). | Find working models; paste the suggested lines. |
+| Blocked by your provider settings | OpenRouter: *No endpoints found matching your data policy*. No request reaches a model, so the dashboard shows 0 requests. | Open https://openrouter.ai/settings/privacy, allow the free model endpoints, save, then Test all models. |
 | AI models are busy | Every model that could take the request was rate-limited. | Wait a minute and run again, or add another provider's key. |
-| The AI model took too long | No answer within the timeout; other models were tried. | Run again. |
+| The AI model took too long | The model did not start answering within 45 seconds (queued) or did not finish in time; other models were tried. | Run again; if it keeps happening, move that model lower in the list. |
+| Can't reach the AI provider | No connection within 10 seconds (firewall, proxy or DNS). | Check the network, or rely on the other providers. |
 | No AI model could answer | Every model in the list failed. | Test all models. |
 | The review took too long | The 10-minute limit was reached. | Run again; finished AI calls are cached. |
 | AI is not set up | No model has a key. | Add a key to `.env` and restart. |
@@ -304,8 +323,9 @@ that.
   a TLS-inspecting proxy. Set `USE_SYSTEM_CERTS=false` to turn this off.
 - Zscaler may block downloading `.py` files through the GitHub contents API. When that happens the review
   still runs and verifies findings against the PR diff only, and the review details note it.
-- `api.groq.com` is blocked on the build network, which is why NVIDIA comes first in the model lists. A
-  blocked provider is detected (*Can't reach the AI provider*) and skipped for a minute at a time.
+- `api.groq.com` and `openrouter.ai` are blocked on the build network. A blocked provider is detected
+  (*Could not connect to … within 10 seconds* / *Can't reach the AI provider*) and skipped for a minute
+  at a time, so the other providers take over.
 
 ## 10. API (JSON, used by the frontend)
 
@@ -317,6 +337,7 @@ that.
 | `GET /api/v1/profiles`, `DELETE /api/v1/profiles/<id>` | Saved profiles (no tokens); forget a profile |
 | `GET /api/v1/models` | Configured AI models: role (lead/worker), key present, current health |
 | `POST /api/v1/models/check` | Send every model one tiny request; for unknown model IDs, list the IDs the key can use |
+| `POST /api/v1/models/discover` | For each provider with a key: list its catalog, try the likely chat models, and return per-model results plus suggested `LLM_MASTER` / `LLM_WORKERS` lines |
 | `GET /api/v1/github/repos?owner=` | List GitHub repositories (yours, or a user's/organization's) |
 | `GET/POST /api/v1/repos`, `DELETE /api/v1/repos/<owner>/<repo>` | Saved repositories (per profile) |
 | `GET /api/v1/repos/<o>/<r>/overview`, `/brief`, `/branches`, `/pulls` | Repository overview data |

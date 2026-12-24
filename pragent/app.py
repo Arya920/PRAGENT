@@ -19,8 +19,8 @@ from .config import ROOT, Settings, enable_system_certificates, load_settings
 from .github_client import GitHubClient, GitHubError, validate_full_name
 from .errors import describe
 from .jobs import JobManager
-from .llm import (Health, LLMClient, LLMError, OpenAICompatibleClient, Pools, build_pools, list_remote_models,
-                  ping)
+from .llm import (Health, LLMClient, LLMError, OpenAICompatibleClient, Pools, build_pools, chat_candidates,
+                  list_remote_models, make_client, ping)
 from .pipeline import README_NAMES, Deps, _read_first
 from .rules import RuleSet, RulesError, parse_rules
 from .store import Store
@@ -36,6 +36,8 @@ _TOKEN_RE = re.compile(r"^[A-Za-z0-9_.\-]{20,255}$")
 # Reachable without signing in. Every other /api/ route needs a profile in the session.
 _PUBLIC_ENDPOINTS = {"health", "config", "get_session", "sign_in", "resume_session", "sign_out", "list_profiles",
                      "forget_profile"}
+# How many not-yet-configured models "Find working models" tries per provider (each try is one real request).
+DISCOVER_LIMITS = {"nvidia": 6, "groq": 5, "openrouter": 6, "sambanova": 3}
 
 # Windows can map .js to text/plain in the registry, which breaks ES modules in the browser.
 mimetypes.add_type("application/javascript", ".js")
@@ -296,12 +298,9 @@ def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClien
         results: Dict[str, Dict[str, Any]] = {}
         if targets:
             with ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
-                for entry, outcome in zip(targets, pool.map(lambda e: ping(e["client"], timeout=45.0), targets)):
+                for entry, outcome in zip(targets, pool.map(lambda e: ping(e["client"]), targets)):
                     results[entry["label"]] = outcome
-                    if outcome["ok"]:
-                        model_health.success(entry["client"], outcome["seconds"])
-                    else:
-                        model_health.failure(entry["client"], LLMError(outcome["code"], outcome["message"]))
+                    record_test(entry["client"], outcome)
         suggestions: Dict[str, List[str]] = {}
         for entry in targets:
             outcome = results[entry["label"]]
@@ -310,17 +309,102 @@ def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClien
                     or not isinstance(client, OpenAICompatibleClient) or client.provider in suggestions:
                 continue
             try:
-                suggestions[client.provider] = list_remote_models(client)[:400]
+                suggestions[client.provider] = chat_candidates(client.provider, list_remote_models(client), limit=80)
             except LLMError:
                 suggestions[client.provider] = []
         states = model_states()
         for item in states:
             outcome = results.get(item["label"])
             if outcome:
-                item["test"] = dict(outcome, **({"error": describe(outcome["code"], outcome["message"])}
-                                                if not outcome["ok"] else {}))
+                item["test"] = with_error(outcome)
         return jsonify({"models": states, "suggestions": suggestions,
                         "working": sum(1 for r in results.values() if r["ok"]), "tested": len(results)})
+
+    def record_test(client: LLMClient, outcome: Dict[str, Any]) -> None:
+        if outcome["ok"]:
+            model_health.success(client, outcome["seconds"])
+        else:
+            model_health.failure(client, LLMError(outcome["code"], outcome["message"]))
+
+    def with_error(outcome: Dict[str, Any]) -> Dict[str, Any]:
+        return dict(outcome, **({"error": describe(outcome["code"], outcome["message"])} if not outcome["ok"] else {}))
+
+    def discover_provider(provider: str) -> Dict[str, Any]:
+        """Ask one provider for its model list, then try the configured models plus the most promising others."""
+        info = settings.providers.get(provider) or {}
+        out: Dict[str, Any] = {"provider": provider, "key_env": info.get("key_env", ""), "catalog": 0,
+                               "error": None, "results": []}
+        configured = [e for e in model_entries if e["provider"] == provider and e["has_key"]]
+        ids: List[str] = []
+        probe = settings.provider_spec(provider, "models")
+        try:
+            ids = list_remote_models(make_client(probe, settings)) if probe else []
+            out["catalog"] = len(ids)
+        except LLMError as err:
+            out["error"] = describe(err.code, err.message)
+            if err.code in ("llm_auth", "llm_unreachable", "llm_quota"):
+                return out
+        trials: List[Tuple[LLMClient, bool, int]] = []
+        for entry in configured:
+            spec = settings.provider_spec(provider, entry["model"])
+            client = entry["client"] or (make_client(spec, settings) if spec else None)
+            if client is not None:
+                trials.append((client, True, len(trials)))
+        extra = chat_candidates(provider, ids, skip=[e["model"] for e in configured],
+                                limit=DISCOVER_LIMITS.get(provider, 4))
+        for rank, model in enumerate(extra):
+            spec = settings.provider_spec(provider, model)
+            if spec is not None:
+                trials.append((make_client(spec, settings), False, 100 + rank))
+        if not trials:
+            return out
+        with ThreadPoolExecutor(max_workers=min(3, len(trials))) as pool:
+            outcomes = list(pool.map(lambda t: ping(t[0], timeout=40.0, first_token=25.0), trials))
+        for (client, is_configured, rank), outcome in zip(trials, outcomes):
+            if is_configured:
+                record_test(client, outcome)
+            out["results"].append(dict(with_error(outcome), label=client.label, model=client.model,
+                                       provider=provider, configured=is_configured, rank=rank))
+        return out
+
+    def suggested_lines(found: List[Dict[str, Any]]) -> List[str]:
+        """LLM_MASTER / LLM_WORKERS lines made of models that answered: configured ones keep their order, fast
+        ones before slow ones, SambaNova (20 requests a day) last."""
+        ok = [r for r in found if r["ok"]]
+        if not ok:
+            return []
+        master_order = [s.label for s in settings.master_models]
+        worker_order = [s.label for s in settings.worker_models]
+
+        def order(r: Dict[str, Any], preferred: List[str], by_speed: bool) -> Tuple[Any, ...]:
+            place = preferred.index(r["label"]) if r["label"] in preferred else 50 + (
+                r["seconds"] if by_speed else r["rank"])
+            return (r["slow"], r["provider"] == "sambanova", place)
+
+        master = [r["label"] for r in sorted(ok, key=lambda r: order(r, master_order, False))][:4]
+        workers = [r["label"] for r in sorted(ok, key=lambda r: order(r, worker_order, True))][:5]
+        return [f"LLM_MASTER={','.join(master)}", f"LLM_WORKERS={','.join(workers)}"]
+
+    @app.post("/api/v1/models/discover")
+    def discover_models():
+        """Try models on every provider that has a key, and suggest .env lines made of the ones that answer."""
+        providers = [p for p in settings.providers_with_keys() if (settings.providers[p] or {}).get("key_env")]
+        reports: List[Dict[str, Any]] = []
+        if providers:
+            with ThreadPoolExecutor(max_workers=len(providers)) as pool:
+                reports = list(pool.map(discover_provider, providers))
+        found = [r for rep in reports for r in rep["results"]]
+        tested = {r["label"]: r for r in found if r["configured"]}
+        states = model_states()
+        for item in states:
+            if item["label"] in tested:
+                item["test"] = tested[item["label"]]
+        return jsonify({"providers": reports, "env_lines": suggested_lines(found), "models": states,
+                        "working": sum(1 for r in found if r["ok"]), "tested": len(found),
+                        "missing_keys": sorted(str((settings.providers[p] or {}).get("key_env"))
+                                               for p in settings.providers
+                                               if (settings.providers[p] or {}).get("key_env")
+                                               and p not in providers)})
 
     # ------------------------------------------------------------------ session (sign in as a profile)
     @app.get("/api/v1/session")

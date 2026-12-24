@@ -67,6 +67,7 @@ export const endpoints = {
   cancelJob: (id) => api(`/jobs/${encodeURIComponent(id)}/cancel`, { method: "POST" }),
   models: () => api("/models"),
   checkModels: () => api("/models/check", { method: "POST" }),
+  discoverModels: () => api("/models/discover", { method: "POST" }),
   review: (id) => api(`/reviews/${Number(id)}`),
   dismiss: (id, fingerprint, reason) => api(`/reviews/${Number(id)}/findings/dismiss`, { method: "POST", body: { fingerprint, reason } }),
   undismiss: (id, fingerprint) => api(`/reviews/${Number(id)}/findings/undismiss`, { method: "POST", body: { fingerprint } }),

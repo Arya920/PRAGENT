@@ -1,10 +1,12 @@
+import json
 from datetime import datetime, timezone
 
 import pytest
+import requests
 
 from pragent.config import Settings, parse_model_specs
 from pragent.llm import (FakeLLM, Health, LLMError, LLMJSONError, ModelPool, OpenAICompatibleClient, RateLimitError,
-                         build_pools, extract_json, parse_wait_seconds, ping)
+                         build_pools, chat_candidates, extract_json, parse_wait_seconds, ping)
 from pragent.store import Store
 from tests.fixtures.record_github import FakeResponse
 
@@ -44,15 +46,50 @@ def test_parse_wait_seconds():
     assert parse_wait_seconds({}) is None
 
 
+def test_daily_and_epoch_reset_headers():
+    now = datetime(2024, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+    day = {"x-ratelimit-reset-requests-day": "3600", "x-ratelimit-remaining-requests-day": "0"}
+    assert parse_wait_seconds(day, now=now) == 3600
+    assert parse_wait_seconds(dict(day, **{"x-ratelimit-remaining-requests-day": "4"}), now=now) is None
+    assert parse_wait_seconds({"x-ratelimit-reset-requests": str(int(now.timestamp()) + 30)}, now=now) == 30
+
+
 # --------------------------------------------------------------------------- one provider client
 class FakePost:
     def __init__(self, responses):
         self.responses = list(responses)
         self.calls = 0
+        self.sent = []
 
-    def post(self, url, json=None, headers=None, timeout=None):
+    def post(self, url, json=None, headers=None, timeout=None, **kw):
         self.calls += 1
-        return self.responses.pop(0)
+        self.sent.append(dict(kw, json=json, timeout=timeout))
+        reply = self.responses.pop(0)
+        if isinstance(reply, BaseException):
+            raise reply
+        return reply
+
+
+class FakeStream(FakeResponse):
+    """A streamed (server-sent events) reply; each line moves `clock` on by `step` seconds."""
+
+    def __init__(self, lines, clock=None, step=0.0):
+        super().__init__(200, text="")
+        self.headers = {"Content-Type": "text/event-stream; charset=utf-8"}
+        self.lines, self.clock, self.step, self.closed = lines, clock, step, False
+
+    def iter_lines(self):
+        for line in self.lines:
+            if self.clock is not None:
+                self.clock.now += self.step
+            yield line.encode("utf-8")
+
+    def close(self):
+        self.closed = True
+
+
+def sse(obj):
+    return "data: " + json.dumps(obj)
 
 
 def ok(text="hello", usage=None):
@@ -123,6 +160,73 @@ def test_client_side_rpm_guard_refuses_long_waits():
         client.complete([{"role": "user", "content": "b"}])
 
 
+def test_streamed_reply_is_read_with_usage_and_first_word_time():
+    clock = Clock()
+    reply = FakeStream([": keep-alive", "", sse({"choices": [{"delta": {"reasoning_content": "hmm"}}]}),
+                        sse({"choices": [{"delta": {"content": "hel"}}]}),
+                        sse({"choices": [{"delta": {"content": "lo"}, "finish_reason": "stop"}],
+                             "x_groq": {"usage": {"prompt_tokens": 9, "completion_tokens": 2}}}),
+                        "data: [DONE]", sse({"choices": [{"delta": {"content": "ignored"}}]})], clock, step=0.5)
+    client, session, _ = make_client([reply], clock=clock)
+    result = client.send([{"role": "user", "content": "hi"}])
+    assert (result.text, result.tokens_in, result.tokens_out, result.first_seconds) == ("hello", 9, 2, 1.5)
+    assert session.sent[0]["json"]["stream"] is True and session.sent[0]["stream"] is True and reply.closed
+
+
+def test_queued_model_fails_on_first_word_deadline_and_blocked_connection_is_named():
+    clock = Clock()
+    queued = FakeStream([": OPENROUTER PROCESSING"] * 10, clock, step=10)
+    client, _, _ = make_client([queued, requests.exceptions.ReadTimeout("Read timed out."),
+                                requests.exceptions.ConnectTimeout("connect")], clock=clock, first_token_timeout=25)
+    for _ in range(2):
+        with pytest.raises(LLMError) as err:
+            client.send([{"role": "user", "content": "x"}])
+        assert err.value.code == "llm_timeout" and not err.value.started
+        assert "did not start answering within 25 seconds" in err.value.message
+    with pytest.raises(LLMError) as err:
+        client.send([{"role": "user", "content": "x"}])
+    assert err.value.code == "llm_unreachable" and "(x)" in err.value.message and "firewall" in err.value.message
+
+
+def test_slow_but_answering_model_counts_as_working_in_a_ping():
+    clock = Clock()
+    words = [sse({"choices": [{"delta": {"content": "O"}}]})] * 20
+    client, _, _ = make_client([FakeStream(words, clock, step=10), FakeStream(words, clock, step=10)], clock=clock)
+    with pytest.raises(LLMError) as err:
+        client.send([{"role": "user", "content": "x"}], timeout=60)
+    assert err.value.code == "llm_timeout" and err.value.started and "did not finish within 60" in err.value.message
+    out = ping(client, timeout=60, first_token=40)
+    assert (out["ok"], out["slow"]) == (True, True) and "slowly" in out["message"]
+
+
+def test_provider_reasons_are_kept_and_secrets_are_not():
+    policy = FakeResponse(404, {"error": {"code": 404, "message": "No endpoints found matching your data policy "
+                                          "(Free model publication). Configure: https://openrouter.ai/settings/privacy"}})
+    tier = FakeResponse(403, {"error": {"message": "Model big-x is not available for your tier"}})
+    bad_key = FakeResponse(403, {"error": {"message": "Invalid API key nvapi-" + "z" * 40}})
+    in_stream = FakeStream([": OPENROUTER PROCESSING",
+                            sse({"error": {"code": 404, "message": "No endpoints found for qwen/old:free."}})])
+    client, _, _ = make_client([policy, tier, bad_key, in_stream], provider="openrouter")
+    seen = []
+    for _ in range(4):
+        with pytest.raises(LLMError) as err:
+            client.send([{"role": "user", "content": "x"}])
+        seen.append((err.value.code, err.value.message))
+    assert [code for code, _ in seen] == ["llm_policy_blocked", "llm_model_unavailable", "llm_auth",
+                                          "llm_model_unavailable"]
+    assert "openrouter.ai/settings/privacy" in seen[0][1] and "not available for your tier" in seen[1][1]
+    assert "nvapi-" not in seen[2][1] and "no longer free" in seen[3][1]
+
+
+def test_chat_candidates_skip_non_chat_models_and_rank_small_ones_last():
+    ids = ["nvidia/nv-embedqa-e5-v5", "meta/llama-guard-4-12b", "google/gemma-3-4b-it", "zzz/other-70b",
+           "openai/whisper-large-v3", "qwen/qwen4-35b-a3b", "nvidia/nemotron-3-ultra-550b-a55b"]
+    assert chat_candidates("nvidia", ids, skip=["nvidia/nemotron-3-ultra-550b-a55b"]) == \
+        ["qwen/qwen4-35b-a3b", "zzz/other-70b", "google/gemma-3-4b-it"]
+    assert chat_candidates("openrouter", ["openai/gpt-oss-120b", "openai/gpt-oss-120b:free",
+                                          "x/text-embed:free"]) == ["openai/gpt-oss-120b:free"]
+
+
 # --------------------------------------------------------------------------- pool: failover and health
 class Clock:
     def __init__(self):
@@ -161,6 +265,12 @@ def test_pool_fails_over_and_remembers_a_missing_model():
     assert len(gone.calls) == 1                                   # disabled: not tried again
     assert pool.health.describe(gone)["state"] == "unavailable"
     assert pool.model == "good"
+
+    blocked = fake("blocked", LLMError("llm_policy_blocked", "openrouter:blocked is blocked by your settings."),
+                   provider="openrouter")
+    pool2, _ = pool_of([blocked, good])
+    pool2.complete_json(MSG)
+    assert pool2.health.check(blocked)[0] == "disabled"
 
 
 def test_auth_failure_disables_every_model_of_that_provider():

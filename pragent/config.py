@@ -83,7 +83,8 @@ def parse_model_specs(entries: Sequence[str], providers: Dict[str, Dict[str, Any
             continue
         seen.add(f"{provider}:{model}")
         key_env = str(info.get("key_env") or "")
-        limits = {k: info.get(k) for k in ("rpm", "tpm", "input_tokens_per_call", "limit_scope") if k in info}
+        limits = {k: info.get(k) for k in ("rpm", "tpm", "input_tokens_per_call", "limit_scope", "stream")
+                  if k in info}
         out.append(ModelSpec(provider, model, str(info.get("base_url") or "").rstrip("/"), key_env,
                              _secret(key_env) if key_env else None, limits))
     return out
@@ -110,6 +111,17 @@ class Settings:
     pool_wait_cap_seconds: float = 90.0  # longest the pool waits when every model is cooling down
     llm_max_output_tokens: int = 4096
     llm_timeout_seconds: float = 120.0
+    llm_first_token_seconds: float = 45.0  # no first word by then -> the model is queued; fail over
+    providers: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+
+    def provider_spec(self, provider: str, model: str) -> Optional[ModelSpec]:
+        """A spec for any model of a configured provider (used to try models that are not in the lists)."""
+        specs = parse_model_specs([f"{provider}:{model}"], self.providers, [])
+        return specs[0] if specs else None
+
+    def providers_with_keys(self) -> List[str]:
+        return [name for name, info in self.providers.items()
+                if not info.get("key_env") or _secret(str(info.get("key_env")))]
 
     @property
     def ready_master(self) -> List[ModelSpec]:
@@ -187,6 +199,7 @@ def load_settings(env_file: Optional[Path] = None) -> Settings:
         db_path=Path(db_path) if db_path else ROOT / "data" / "pragent.db",
         host=os.environ.get("PRAGENT_HOST", "127.0.0.1").strip() or "127.0.0.1",
         port=_int("PRAGENT_PORT", 5000),
+        providers=providers,
     )
 
 

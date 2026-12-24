@@ -3,6 +3,7 @@
 import pytest
 
 from pragent.app import create_app
+from pragent.config import parse_model_specs
 from pragent.llm import FakeLLM, Health, LLMError, ModelPool, Pools
 from pragent.store import Store
 from tests.conftest import make_settings
@@ -269,6 +270,44 @@ def test_models_page_lists_roles_states_and_tests_each_model(settings, tmp_path,
     assert states["nvidia:gone"]["state"] == "unavailable"
     error = states["nvidia:gone"]["test"]["error"]
     assert error["title"] and error["hints"] and states["openrouter:good"]["test"]["ok"] is True
+
+
+class ProviderSession:
+    """Answers like a provider: a model list, and chat replies (one model id is gone)."""
+
+    def get(self, url, headers=None, timeout=None):
+        return FakeResponse(200, {"data": [{"id": i} for i in ("openai/gpt-oss-120b", "whisper-large-v3",
+                                                               "qwen/qwen3-32b", "gone-model-70b")]})
+
+    def post(self, url, json=None, headers=None, timeout=None, **kw):
+        if json["model"] == "gone-model-70b":
+            return FakeResponse(404, {"error": {"message": "The model `gone-model-70b` does not exist"}})
+        return FakeResponse(200, {"choices": [{"message": {"content": "OK"}}]})
+
+
+def test_find_working_models_tries_catalog_models_and_suggests_env_lines(tmp_path, github_factory, monkeypatch):
+    providers = {"groq": {"base_url": "https://g/v1", "key_env": "TEST_GROQ_KEY", "rpm": 25},
+                 "sambanova": {"base_url": "https://s/v1", "key_env": "TEST_SN_KEY"}}
+    monkeypatch.setenv("TEST_GROQ_KEY", "gsk_" + "r" * 20)
+    monkeypatch.delenv("TEST_SN_KEY", raising=False)
+    monkeypatch.setattr("pragent.llm.requests.Session", ProviderSession)
+    settings = make_settings(tmp_path, providers=providers,
+                             master_models=parse_model_specs(["groq:openai/gpt-oss-120b"], providers, []))
+    app = create_app(settings, github_factory=github_factory, store=Store(tmp_path / "d.db"), start_jobs=False)
+    c = app.test_client()
+    c.post("/api/v1/session", json={"name": "Arya", "token": TOKEN})
+    found = c.post("/api/v1/models/discover").json
+    assert [p["provider"] for p in found["providers"]] == ["groq"] and found["missing_keys"] == ["TEST_SN_KEY"]
+    results = {r["model"]: r for r in found["providers"][0]["results"]}
+    assert set(results) == {"openai/gpt-oss-120b", "qwen/qwen3-32b", "gone-model-70b"}   # whisper is not a chat model
+    assert results["openai/gpt-oss-120b"]["configured"] and results["qwen/qwen3-32b"]["ok"]
+    assert results["gone-model-70b"]["code"] == "llm_model_unavailable"
+    assert (found["working"], found["tested"]) == (2, 3)
+    master_line, workers_line = found["env_lines"]
+    assert master_line == "LLM_MASTER=groq:openai/gpt-oss-120b,groq:qwen/qwen3-32b"      # configured order first
+    assert set(workers_line.split("=", 1)[1].split(",")) == {"groq:openai/gpt-oss-120b", "groq:qwen/qwen3-32b"}
+    table = {m["label"]: m for m in found["models"]}
+    assert table["groq:openai/gpt-oss-120b"]["test"]["ok"]      # the models table shows the result too
 
 
 def test_cancel_a_queued_job_and_errors_are_explained(settings, tmp_path, github_factory):
