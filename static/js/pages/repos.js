@@ -10,7 +10,6 @@ const RULE_STATUS = {
 
 export function renderRepos(view, ctx) {
   ctx.title("Repositories");
-  const cfg = ctx.config() || {};
   const pickerBody = h("div", { class: "card-body" });
   const savedBody = h("div", { class: "card-body tight" }, loading("Loading saved repositories…"));
   const tabs = [
@@ -18,7 +17,7 @@ export function renderRepos(view, ctx) {
     { id: "owner", label: "Browse a user or organization" },
     { id: "name", label: "Enter a repository" },
   ];
-  let active = cfg.github_token_present ? "mine" : "owner";
+  let active = "mine";   // signed in means a GitHub token is always available
   const tabBar = h("div", { class: "tabs", role: "tablist", "aria-label": "How to choose a repository" });
 
   function drawTabs() {
@@ -80,11 +79,6 @@ export function renderRepos(view, ctx) {
 
   function drawPicker() {
     if (active === "mine") {
-      if (!cfg.github_token_present) {
-        replace(pickerBody, alertBox("info", "A GitHub token is needed to list your repositories",
-          h("span", {}, "Add GITHUB_TOKEN to the .env file and restart PRAgent. Until then, browse a user or organization, or enter a public repository by name.")));
-        return;
-      }
       const results = h("div", { class: "stack" });
       replace(pickerBody, results);
       listInto(results, "");
@@ -93,7 +87,7 @@ export function renderRepos(view, ctx) {
       const results = h("div", { class: "stack" });
       const form = h("form", { class: "form-row", onsubmit: (e) => { e.preventDefault(); const v = input.value.trim(); if (v) listInto(results, v); } },
         input, h("button", { class: "btn", type: "submit" }, "List repositories"));
-      replace(pickerBody, form, h("p", { class: "help mt-s" }, "Shows the owner's public repositories. With a token, private ones you can access are listed under “My GitHub repositories”."), results);
+      replace(pickerBody, form, h("p", { class: "help mt-s" }, "Shows the owner's public repositories. Private ones you can access are listed under “My GitHub repositories”."), results);
       input.focus();
     } else {
       const input = h("input", { type: "text", placeholder: "owner/repo or https://github.com/owner/repo", "aria-label": "Repository name" });

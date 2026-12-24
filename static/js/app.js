@@ -1,16 +1,22 @@
-// Hash router, sidebar and configuration banner.
+// Boot (session check), hash router, sidebar and configuration banner.
 import { endpoints } from "./api.js";
-import { h, replace, alertBox } from "./dom.js";
+import { h, replace, alertBox, errorBox, toast } from "./dom.js";
+import { renderAccount } from "./account.js";
+import { renderLogin } from "./pages/login.js";
 import { renderRepos } from "./pages/repos.js";
 import { renderOverview } from "./pages/overview.js";
 import { renderPull } from "./pages/pr.js";
 
+const loginRoot = document.getElementById("login-screen");
+const shell = document.getElementById("app-shell");
+const account = document.getElementById("account");
 const view = document.getElementById("view");
 const banner = document.getElementById("banner");
 const sideRepos = document.getElementById("side-repos");
 const sideStatus = document.getElementById("side-status");
 let pageToken = 0;
 let config = null;
+let user = null;
 
 const NAME = "[A-Za-z0-9_.-]+";
 const ROUTES = [
@@ -31,11 +37,13 @@ function makeCtx() {
     },
     refreshSidebar: () => loadSidebar(),
     config: () => config,
+    user: () => user,
     title(text) { document.title = text ? `${text} · PRAgent` : "PRAgent"; },
   };
 }
 
 function route() {
+  if (!user) return;
   const hash = location.hash || "#/";
   const ctx = makeCtx();
   for (const r of ROUTES) {
@@ -85,6 +93,7 @@ async function loadConfig() {
   try {
     config = await endpoints.config();
   } catch (err) {
+    config = null;
     replace(banner, alertBox("bad", "Server unreachable", h("span", { text: err.message })));
     return;
   }
@@ -93,12 +102,75 @@ async function loadConfig() {
     h("div", { class: "status-row" }, h("span", { class: `dot ${llm.ready ? "ok" : "bad"}`, "aria-hidden": "true" }),
       h("span", {}, h("strong", {}, "LLM: "), llm.ready ? `${llm.provider} ready` : "not configured")),
     llm.model ? h("div", { class: "model", title: "Model (change in pragent/llm_provider.py)" }, llm.model) : null,
-    h("div", { class: "status-row" }, h("span", { class: `dot ${config.github_token_present ? "ok" : "warn"}`, "aria-hidden": "true" }),
-      h("span", {}, h("strong", {}, "GitHub: "), config.github_token_present ? "token set" : "no token (public, 60/h)")));
+    h("div", { class: "status-row" }, h("span", { class: "dot ok", "aria-hidden": "true" }),
+      h("span", {}, h("strong", {}, "GitHub: "), user ? `@${user.github_login}` : "signed in")));
   replace(banner, (config.messages || []).map((m) => alertBox("warn", null, h("span", { text: m }))));
 }
 
+// ---------------------------------------------------------------- session
+async function enterApp(signedIn) {
+  user = signedIn;
+  loginRoot.hidden = true;
+  replace(loginRoot);
+  shell.hidden = false;
+  renderAccount(account, user, { onSignOut: signOut, onForget: forgetProfile });
+  await loadConfig();   // pages read the configuration, so it must be loaded before the first route
+  loadSidebar();
+  route();
+}
+
+function showLogin(notice) {
+  user = null;
+  config = null;
+  pageToken++;   // stops timers and pending renders of the page that was open
+  renderAccount(account, null, {});
+  replace(view);
+  replace(banner);
+  replace(sideRepos);
+  shell.hidden = true;
+  loginRoot.hidden = false;
+  renderLogin(loginRoot, { notice, onSignedIn: (u) => { enterApp(u); toast(`Signed in as ${u.name}`); } });
+}
+
+// Explicit sign-out or switch: the next profile starts on the Repositories page, not the previous user's page.
+function resetLocation() {
+  if (location.hash && location.hash !== "#/") history.replaceState(null, "", `${location.pathname}${location.search}#/`);
+}
+
+async function signOut() {
+  try { await endpoints.signOut(); } catch { /* the session is dropped on the page either way */ }
+  resetLocation();
+  showLogin();
+}
+
+async function forgetProfile() {
+  if (!user || !confirm(`Forget ${user.name} (@${user.github_login}) on this computer? The saved GitHub token is deleted and you are signed out.`)) return;
+  try {
+    await endpoints.forgetProfile(user.id);
+    resetLocation();
+    showLogin();
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+async function boot() {
+  try {
+    const { user: current } = await endpoints.session();
+    if (current) await enterApp(current);
+    else showLogin();
+  } catch (err) {
+    loginRoot.hidden = false;
+    replace(loginRoot, h("div", { class: "login-panel" }, h("div", { class: "login-card" },
+      h("h2", {}, "PRAgent"), h("div", { class: "mt" }, errorBox(err, () => boot())))));
+  }
+}
+
+window.addEventListener("pragent:signed-out", (e) => {
+  if (!user) return;
+  const detail = e.detail || {};
+  showLogin(detail.code === "token_unreadable" ? detail.message
+    : "Your session has ended (PRAgent was restarted, or you signed out in another tab). Choose your profile to continue.");
+});
 window.addEventListener("hashchange", route);
-loadConfig();
-loadSidebar();
-route();
+boot();

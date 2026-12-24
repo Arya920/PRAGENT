@@ -1,6 +1,8 @@
 // Repository overview: open pull requests first, then project summary, rules and branches.
 import { endpoints } from "../api.js";
-import { h, replace, badge, loading, emptyState, errorBox, alertBox, relTime, fullTime, extLink, shortSha, toast, fmtNum } from "../dom.js";
+import { h, replace, badge, loading, emptyState, errorBox, alertBox, relTime, fullTime, extLink, shortSha, toast, fmtNum, openDialog } from "../dom.js";
+
+const EXAMPLE_RULES = "https://github.com/Arya920/ticketdesk/blob/main/RULES.yaml";
 
 const VERDICT_BADGE = {
   changes_requested: ["Changes requested", "bad"],
@@ -19,6 +21,38 @@ export function reviewStatusBadge(pr) {
   if (st === "stale") return h("span", {}, badge("Stale", "warn", "New commits since the last review"), " ",
     verdict ? badge(verdict[0], "", "Verdict of the older review") : null);
   return verdict ? badge(verdict[0], verdict[1]) : badge("Reviewed", "ok");
+}
+
+// Pop-up when the chosen repository has no usable RULES.yaml. Shown until the user dismisses it, then not again
+// for that repository in this browser session; the inline notice on the page stays.
+let rulesDialogOpen = null;
+function rulesDialog(o) {
+  const key = `pragent.rules-notice.${String(o.full_name).toLowerCase()}`;
+  try {
+    if (sessionStorage.getItem(key)) return;
+  } catch { /* storage disabled: show it every time */ }
+  if (rulesDialogOpen && rulesDialogOpen.open) return;
+  const remember = () => { try { sessionStorage.setItem(key, "1"); } catch { /* ignore */ } };
+  const missing = o.rules_status === "no_rules";
+  const col = (cls, title, items) => h("div", { class: `modal-col ${cls}` }, h("h3", {}, title), h("ul", {}, items.map((t) => h("li", {}, t))));
+  const cols = h("div", { class: "modal-cols" },
+    col("yes", "Still available", ["Plain-English summary of every pull request", "Files added, changed and deleted", "Project overview"]),
+    col("no", "Not possible", ["Checking pull requests against the repository's rules", "Rule violations and a pass / fail verdict"]));
+  if (missing) {
+    rulesDialogOpen = openDialog("RULES.yaml is not available in this repository", "warn", [
+      h("p", {}, h("strong", {}, o.full_name), " has no RULES.yaml on its default branch ", h("span", { class: "branch" }, o.default_branch || "main"),
+        ", so some of the core review won't be possible for this repository."),
+      cols,
+      h("p", { class: "help" }, "To turn on rule checks, add a RULES.yaml file to the default branch (",
+        extLink(EXAMPLE_RULES, "see an example ↗"), "), then reopen this repository."),
+    ], { onDismiss: remember });
+  } else {
+    rulesDialogOpen = openDialog("RULES.yaml could not be read", "bad", [
+      h("p", {}, h("strong", {}, o.full_name), " has a RULES.yaml, but it is not valid, so some of the core review won't be possible until it is fixed."),
+      (o.rules_errors || []).length ? h("ul", { class: "bullets" }, o.rules_errors.slice(0, 6).map((e) => h("li", {}, e))) : null,
+      cols,
+    ], { onDismiss: remember });
+  }
 }
 
 export function renderOverview(view, ctx, fullName) {
@@ -101,11 +135,13 @@ export function renderOverview(view, ctx, fullName) {
           try { await endpoints.addRepo(o.full_name); toast("Saved"); ctx.refreshSidebar(); e.target.remove(); } catch (err) { toast(err.message); e.target.disabled = false; }
         } }, "Save to my repositories")));
       const kinds = { ok: "ok", no_rules: "warn", rules_invalid: "bad" };
+      if (o.saved) ctx.refreshSidebar();   // the overview just re-read RULES.yaml; keep the sidebar label in step
       if (o.rules_status !== "ok") {
         replace(notices, alertBox(kinds[o.rules_status], o.rules_status === "no_rules" ? "No RULES.yaml" : "RULES.yaml is invalid",
           h("span", {}, o.rules_message),
           (o.rules_errors || []).length ? h("ul", { class: "bullets" }, o.rules_errors.map((e) => h("li", {}, e))) : null));
         notices.classList.add("mt", "mb");
+        rulesDialog(o);
       } else if ((o.rules_warnings || []).length) {
         replace(notices, alertBox("info", "RULES.yaml notes", h("ul", { class: "bullets" }, o.rules_warnings.map((w) => h("li", {}, w)))));
       }

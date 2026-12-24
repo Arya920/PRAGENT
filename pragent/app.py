@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import logging
 import mimetypes
+import re
+import secrets
 import threading
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, g, jsonify, request, send_from_directory, session
 from werkzeug.exceptions import HTTPException
 
 from . import __version__
@@ -20,12 +22,17 @@ from .pipeline import README_NAMES, Deps, _read_first
 from .rules import RuleSet, RulesError, parse_rules
 from .store import Store
 from .summary import change_facts
+from .vault import Vault, VaultError, fingerprint
 from .verdict import finalize
 
 log = logging.getLogger("pragent.app")
 STATIC_DIR = ROOT / "static"
 DECISIONS = ("approve", "request_changes", "comment")
 _AUTO = object()
+_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.\-]{20,255}$")
+# Reachable without signing in. Every other /api/ route needs a profile in the session.
+_PUBLIC_ENDPOINTS = {"health", "config", "get_session", "sign_in", "resume_session", "sign_out", "list_profiles",
+                     "forget_profile"}
 
 # Windows can map .js to text/plain in the registry, which breaks ES modules in the browser.
 mimetypes.add_type("application/javascript", ".js")
@@ -58,19 +65,29 @@ def _repo_name(owner: str, repo: str) -> str:
 
 
 def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClient] = None, llm: Any = _AUTO,
-               store: Optional[Store] = None, start_jobs: bool = True) -> Flask:
+               store: Optional[Store] = None, start_jobs: bool = True,
+               github_factory: Optional[Callable[[Optional[str]], GitHubClient]] = None,
+               vault: Optional[Vault] = None) -> Flask:
+    """`github_factory(token)` builds the GitHub client for a signed-in profile; `github` (tests) is shared by all."""
     settings = settings or load_settings()
     store = store or Store(settings.db_path)
-    gh = github or GitHubClient(token=settings.github_token)
+    if github_factory is None:
+        github_factory = (lambda token: github) if github is not None else (lambda token: GitHubClient(token=token))
+    vault = vault or Vault(settings.db_path.parent)
     llm_client: Optional[LLMClient] = build_llm(settings, cache=store) if llm is _AUTO else llm
-    deps = Deps(gh=gh, llm=llm_client, store=store, settings=settings)
+    deps = Deps(gh=github_factory(None), llm=llm_client, store=store, settings=settings)
     jobs = JobManager(lambda: deps, start=start_jobs)
     briefs: Dict[Tuple[str, str], Dict[str, Any]] = {}
     brief_lock = threading.Lock()
+    clients: Dict[int, Tuple[str, GitHubClient]] = {}  # profile id -> (token fingerprint, client)
+    clients_lock = threading.Lock()
 
     app = Flask(__name__, static_folder=None)
     app.json.sort_keys = False
-    app.config.update(PRAGENT_DEPS=deps, PRAGENT_JOBS=jobs)
+    # A fresh key on every start: restarting PRAgent (or closing the browser) asks who is using it again.
+    app.secret_key = secrets.token_hex(32)
+    app.config.update(PRAGENT_DEPS=deps, PRAGENT_JOBS=jobs, SESSION_COOKIE_NAME="pragent_session",
+                      SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Strict")
 
     # ------------------------------------------------------------------ errors
     @app.errorhandler(ApiError)
@@ -98,9 +115,56 @@ def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClien
         log.exception("unhandled error on %s", request.path)
         return _error(500, "internal_error", "Something went wrong on the server. Details are in the server log.")
 
+    # ------------------------------------------------------------------ profiles and the session guard
+    def gh() -> GitHubClient:
+        return g.gh
+
+    def profile_id() -> int:
+        return int(g.profile["id"])
+
+    def client_for(pid: int) -> GitHubClient:
+        secret = store.profile_secret(pid)
+        if secret is None:
+            session.clear()
+            raise ApiError(401, "login_required", "Sign in to continue.")
+        sha, blob = secret
+        with clients_lock:
+            cached = clients.get(pid)
+        if cached and cached[0] == sha:
+            return cached[1]
+        try:
+            token = vault.decrypt(blob)
+        except VaultError:
+            session.clear()
+            raise ApiError(401, "token_unreadable", "The saved GitHub token for this profile cannot be decrypted on "
+                                                    "this computer. Sign in again with your token.")
+        client = github_factory(token)
+        with clients_lock:
+            clients[pid] = (sha, client)
+        return client
+
+    def remember_client(pid: int, token: str, client: GitHubClient) -> None:
+        with clients_lock:
+            clients[pid] = (fingerprint(token), client)
+
+    @app.before_request
+    def _load_profile():
+        g.profile = None
+        pid = session.get("profile_id")
+        if isinstance(pid, int):
+            g.profile = store.get_profile(pid)
+            if g.profile is None:
+                session.clear()
+        if not request.path.startswith("/api/") or request.url_rule is None or request.endpoint in _PUBLIC_ENDPOINTS:
+            return None
+        if g.profile is None:
+            return _error(401, "login_required", "Sign in to continue.")
+        g.gh = client_for(g.profile["id"])
+        return None
+
     # ------------------------------------------------------------------ helpers
     def load_rules(repo: str, ref: str) -> Dict[str, Any]:
-        text = _read_first(gh, repo, ("RULES.yaml",), ref)
+        text = _read_first(gh(), repo, ("RULES.yaml",), ref)
         if text is None:
             return {"status": "no_rules", "ruleset": None, "errors": [], "warnings": [],
                     "message": f"This repository has no RULES.yaml on '{ref}'. PR summaries still work, but no "
@@ -123,7 +187,7 @@ def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClien
         current_head, stale = None, None
         if check_stale:
             try:
-                current_head = gh.get_pull(row["repo"], row["pr_number"])["head_sha"]
+                current_head = gh().get_pull(row["repo"], row["pr_number"])["head_sha"]
                 stale = current_head != row["head_sha"]
             except GitHubError:
                 stale = None
@@ -155,16 +219,99 @@ def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClien
     @app.get("/api/v1/config")
     def config():
         status = settings.key_status()
-        status["github_rate"] = dict(gh.rate)
+        with clients_lock:
+            cached = clients.get(g.profile["id"]) if g.profile else None
+        status["github_token_present"] = g.profile is not None
+        status["github_rate"] = dict(cached[1].rate) if cached else {}
         status["llm_active"] = llm_client is not None
         return jsonify(status)
+
+    # ------------------------------------------------------------------ session (sign in as a profile)
+    @app.get("/api/v1/session")
+    def get_session():
+        return jsonify({"user": g.profile})
+
+    @app.post("/api/v1/session")
+    def sign_in():
+        body = _body()
+        name = " ".join(str(body.get("name") or "").split())
+        if not name or len(name) > 60:
+            raise ApiError(400, "invalid_name", "Enter your name (up to 60 characters).")
+        if body.get("use_env_token"):
+            token = settings.github_token
+            if not token:
+                raise ApiError(400, "no_env_token", "There is no GITHUB_TOKEN in the server's .env file.")
+        else:
+            token = str(body.get("token") or "").strip()
+            if not _TOKEN_RE.match(token):
+                raise ApiError(400, "invalid_token", "That does not look like a GitHub token. Paste a personal access "
+                                                     "token (it usually starts with ghp_ or github_pat_).")
+        client = github_factory(token)
+        try:
+            user = client.get_user()
+        except GitHubError as exc:
+            if exc.status == 401:
+                raise ApiError(400, "invalid_token", "GitHub rejected this token. Check that it was copied completely "
+                                                     "and has not expired or been revoked.")
+            raise
+        if not user["login"]:
+            raise ApiError(502, "github_error", "GitHub did not return the account that owns this token.")
+        try:
+            sealed = vault.encrypt(token)
+        except VaultError as exc:
+            raise ApiError(500, "vault_unavailable", str(exc))
+        profile = store.save_profile(name, user["login"], user["avatar_url"], fingerprint(token), sealed)
+        remember_client(profile["id"], token, client)
+        session.clear()
+        session["profile_id"] = profile["id"]
+        return jsonify({"user": profile})
+
+    @app.post("/api/v1/session/resume")
+    def resume_session():
+        pid = _body().get("profile_id")
+        if not isinstance(pid, int) or isinstance(pid, bool):
+            raise ApiError(400, "invalid_profile", "profile_id must be a number.")
+        profile = store.get_profile(pid)
+        if profile is None:
+            raise ApiError(404, "profile_not_found", "That profile no longer exists. Create a new one.")
+        try:
+            client_for(pid).get_user()
+        except GitHubError as exc:
+            if exc.status == 401:
+                raise ApiError(409, "token_expired", f"GitHub no longer accepts the saved token for {profile['name']}. "
+                                                     "Enter a new token to continue.")
+            raise
+        store.touch_profile(pid)
+        session.clear()
+        session["profile_id"] = pid
+        return jsonify({"user": store.get_profile(pid)})
+
+    @app.delete("/api/v1/session")
+    def sign_out():
+        session.clear()
+        return "", 204
+
+    @app.get("/api/v1/profiles")
+    def list_profiles():
+        return jsonify({"profiles": store.list_profiles(), "env_token_available": bool(settings.github_token),
+                        "token_storage": vault.name})
+
+    @app.delete("/api/v1/profiles/<int:pid>")
+    def forget_profile(pid: int):
+        if not store.delete_profile(pid):
+            raise ApiError(404, "profile_not_found", "That profile no longer exists.")
+        with clients_lock:
+            clients.pop(pid, None)
+        if session.get("profile_id") == pid:
+            session.clear()
+        return "", 204
 
     # ------------------------------------------------------------------ GitHub discovery (repo picker)
     @app.get("/api/v1/github/repos")
     def github_repos():
         owner = (request.args.get("owner") or "").strip()
-        repos = gh.list_owner_repos(owner) if owner else gh.list_accessible_repos()
-        saved = {r["full_name"].lower() for r in store.list_repos()}
+        repos = gh().list_owner_repos(owner) if owner else gh().list_accessible_repos()
+        saved = {r["full_name"].lower() for r in store.list_repos(profile_id())}
         for r in repos:
             r["saved"] = (r["full_name"] or "").lower() in saved
         return jsonify({"owner": owner or None, "repos": repos})
@@ -172,41 +319,41 @@ def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClien
     # ------------------------------------------------------------------ saved repositories
     @app.get("/api/v1/repos")
     def list_repos():
-        return jsonify({"repos": store.list_repos()})
+        return jsonify({"repos": store.list_repos(profile_id())})
 
     @app.post("/api/v1/repos")
     def add_repo():
         full_name = validate_full_name(str(_body().get("full_name") or ""))
-        info = gh.get_repo(full_name)
+        info = gh().get_repo(full_name)
         full_name = info["full_name"] or full_name
         rules = load_rules(full_name, info["default_branch"])
         count = len(rules["ruleset"].rules) if rules["ruleset"] else 0
         store.upsert_repo(full_name, rules["status"], rules["message"], info["default_branch"] or "",
-                          info["description"], count)
-        return jsonify({"repo": store.get_repo(full_name), "message": rules["message"],
+                          info["description"], count, profile_id=profile_id())
+        return jsonify({"repo": store.get_repo(full_name, profile_id()), "message": rules["message"],
                         "rules_errors": rules["errors"], "rules_warnings": rules["warnings"]}), 201
 
     @app.delete("/api/v1/repos/<owner>/<repo>")
     def remove_repo(owner: str, repo: str):
         name = _repo_name(owner, repo)
-        if not store.remove_repo(name):
+        if not store.remove_repo(name, profile_id()):
             raise ApiError(404, "repo_not_saved", f"{name} is not in your saved repositories.")
         return "", 204
 
     @app.get("/api/v1/repos/<owner>/<repo>/overview")
     def overview(owner: str, repo: str):
         name = _repo_name(owner, repo)
-        info = gh.get_repo(name)
+        info = gh().get_repo(name)
         name = info["full_name"] or name
         branch = info["default_branch"]
         rules = load_rules(name, branch)
-        readme = _read_first(gh, name, README_NAMES, branch)
+        readme = _read_first(gh(), name, README_NAMES, branch)
         try:
-            last_commit = gh.last_commit_date(name, branch)
+            last_commit = gh().last_commit_date(name, branch)
         except GitHubError:
             last_commit = None
-        pulls = gh.list_open_pulls(name)
-        saved = store.get_repo(name)
+        pulls = gh().list_open_pulls(name)
+        saved = store.get_repo(name, profile_id())
         if saved:
             count = len(rules["ruleset"].rules) if rules["ruleset"] else 0
             store.upsert_repo(name, rules["status"], rules["message"], branch or "", info["description"], count)
@@ -230,15 +377,15 @@ def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClien
     @app.get("/api/v1/repos/<owner>/<repo>/brief")
     def repo_brief(owner: str, repo: str):
         name = _repo_name(owner, repo)
-        info = gh.get_repo(name)
+        info = gh().get_repo(name)
         name = info["full_name"] or name
         key = (name.lower(), info.get("pushed_at") or "")
         with brief_lock:
             if key in briefs:
                 return jsonify(briefs[key])
-        readme = _read_first(gh, name, README_NAMES, info["default_branch"])
+        readme = _read_first(gh(), name, README_NAMES, info["default_branch"])
         try:
-            tree, _ = gh.get_tree(name, info["default_branch"])
+            tree, _ = gh().get_tree(name, info["default_branch"])
         except GitHubError:
             tree = []
         note = ""
@@ -256,12 +403,12 @@ def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClien
     @app.get("/api/v1/repos/<owner>/<repo>/branches")
     def branches(owner: str, repo: str):
         name = _repo_name(owner, repo)
-        return jsonify({"branches": gh.list_branches(name)})
+        return jsonify({"branches": gh().list_branches(name)})
 
     @app.get("/api/v1/repos/<owner>/<repo>/pulls")
     def pulls(owner: str, repo: str):
         name = _repo_name(owner, repo)
-        open_pulls = gh.list_open_pulls(name)
+        open_pulls = gh().list_open_pulls(name)
         latest = store.latest_reviews_by_pr(name)
         dismissed = store.dismissals(name)
         running = jobs.active_numbers(name)
@@ -288,10 +435,10 @@ def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClien
     @app.get("/api/v1/repos/<owner>/<repo>/pulls/<int:number>")
     def pull_detail(owner: str, repo: str, number: int):
         name = _repo_name(owner, repo)
-        pull = gh.get_pull(name, number)
-        files = gh.list_pull_files(name, number)
+        pull = gh().get_pull(name, number)
+        files = gh().list_pull_files(name, number)
         try:
-            commits = gh.list_pull_commits(name, number)
+            commits = gh().list_pull_commits(name, number)
         except GitHubError:
             commits = []
         latest = store.latest_review(name, number)
@@ -309,7 +456,8 @@ def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClien
     def start_review(owner: str, repo: str, number: int):
         name = _repo_name(owner, repo)
         force = bool(_body().get("force", False))
-        job = jobs.submit(name, number, force=force)
+        job = jobs.submit(name, number, force=force,
+                          deps=Deps(gh=gh(), llm=llm_client, store=store, settings=settings))
         return jsonify({"job_id": job.id, "status": job.status}), 202
 
     # ------------------------------------------------------------------ jobs and reviews
@@ -388,7 +536,8 @@ def main() -> None:
                  else "not configured (AI summaries and LLM-judged rules will be skipped)")
     log.info("LLM: %s", llm_state)
     app = create_app(settings)
-    log.info("PRAgent running at http://%s:%d", settings.host, settings.port)
+    log.info("PRAgent running at http://%s:%d (sign in there with your name and a GitHub token)",
+             settings.host, settings.port)
     app.run(host=settings.host, port=settings.port, debug=False, threaded=True, use_reloader=False)
 
 

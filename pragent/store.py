@@ -60,7 +60,24 @@ CREATE TABLE IF NOT EXISTS events (
     payload_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_events_job ON events(job_id);
+CREATE TABLE IF NOT EXISTS profiles (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    github_login TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    avatar_url TEXT NOT NULL DEFAULT '',
+    token_sha256 TEXT NOT NULL,
+    token_encrypted BLOB NOT NULL,
+    created_at TEXT NOT NULL,
+    last_used_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS profile_repos (
+    profile_id INTEGER NOT NULL,
+    full_name TEXT NOT NULL COLLATE NOCASE,
+    added_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, full_name)
+);
 """
+PROFILE_PUBLIC = "id, name, github_login, avatar_url, created_at, last_used_at"
 
 
 def now_iso() -> str:
@@ -97,8 +114,9 @@ class Store:
                 conn.close()
 
     # ------------------------------------------------------------------ repos
+    # `repos` holds repository metadata; `profile_repos` records which profile saved which repository.
     def upsert_repo(self, full_name: str, status: str, status_message: str = "", default_branch: str = "",
-                    description: str = "", rules_count: int = 0) -> None:
+                    description: str = "", rules_count: int = 0, profile_id: Optional[int] = None) -> None:
         with self._conn() as c:
             c.execute(
                 """INSERT INTO repos (full_name, added_at, status, status_message, default_branch, description,
@@ -108,19 +126,86 @@ class Store:
                    description=excluded.description, rules_count=excluded.rules_count""",
                 (full_name, now_iso(), status, status_message, default_branch, description, rules_count),
             )
+            if profile_id is not None:
+                c.execute("INSERT OR IGNORE INTO profile_repos (profile_id, full_name, added_at) VALUES (?, ?, ?)",
+                          (int(profile_id), full_name, now_iso()))
 
-    def list_repos(self) -> List[Dict[str, Any]]:
-        with self._conn() as c:
-            return [dict(r) for r in c.execute("SELECT * FROM repos ORDER BY added_at DESC")]
+    _REPO_COLUMNS = ("r.full_name, l.added_at, r.status, r.status_message, r.default_branch, r.description, "
+                     "r.rules_count")
 
-    def get_repo(self, full_name: str) -> Optional[Dict[str, Any]]:
+    def list_repos(self, profile_id: Optional[int] = None) -> List[Dict[str, Any]]:
         with self._conn() as c:
-            row = c.execute("SELECT * FROM repos WHERE full_name = ? COLLATE NOCASE", (full_name,)).fetchone()
+            if profile_id is None:
+                return [dict(r) for r in c.execute("SELECT * FROM repos ORDER BY added_at DESC")]
+            rows = c.execute(f"SELECT {self._REPO_COLUMNS} FROM profile_repos l JOIN repos r "
+                             "ON r.full_name = l.full_name COLLATE NOCASE WHERE l.profile_id = ? "
+                             "ORDER BY l.added_at DESC", (int(profile_id),))
+            return [dict(r) for r in rows]
+
+    def get_repo(self, full_name: str, profile_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        with self._conn() as c:
+            if profile_id is None:
+                row = c.execute("SELECT * FROM repos WHERE full_name = ? COLLATE NOCASE", (full_name,)).fetchone()
+            else:
+                row = c.execute(f"SELECT {self._REPO_COLUMNS} FROM profile_repos l JOIN repos r "
+                                "ON r.full_name = l.full_name COLLATE NOCASE "
+                                "WHERE l.profile_id = ? AND l.full_name = ? COLLATE NOCASE",
+                                (int(profile_id), full_name)).fetchone()
             return dict(row) if row else None
 
-    def remove_repo(self, full_name: str) -> bool:
+    def remove_repo(self, full_name: str, profile_id: Optional[int] = None) -> bool:
         with self._conn() as c:
+            if profile_id is not None:
+                return c.execute("DELETE FROM profile_repos WHERE profile_id = ? AND full_name = ? COLLATE NOCASE",
+                                 (int(profile_id), full_name)).rowcount > 0
+            c.execute("DELETE FROM profile_repos WHERE full_name = ? COLLATE NOCASE", (full_name,))
             return c.execute("DELETE FROM repos WHERE full_name = ? COLLATE NOCASE", (full_name,)).rowcount > 0
+
+    # ------------------------------------------------------------------ profiles
+    # Tokens arrive here already encrypted (see vault.py); public reads never include them.
+    def save_profile(self, name: str, github_login: str, avatar_url: str, token_sha256: str,
+                     token_encrypted: bytes) -> Dict[str, Any]:
+        now = now_iso()
+        with self._conn() as c:
+            first = c.execute("SELECT COUNT(*) FROM profiles").fetchone()[0] == 0
+            c.execute(
+                """INSERT INTO profiles (name, github_login, avatar_url, token_sha256, token_encrypted, created_at,
+                   last_used_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(github_login) DO UPDATE SET name=excluded.name, avatar_url=excluded.avatar_url,
+                   token_sha256=excluded.token_sha256, token_encrypted=excluded.token_encrypted,
+                   last_used_at=excluded.last_used_at""",
+                (name, github_login, avatar_url, token_sha256, sqlite3.Binary(token_encrypted), now, now))
+            profile_id = int(c.execute("SELECT id FROM profiles WHERE github_login = ?", (github_login,)).fetchone()[0])
+            if first:  # repositories saved before profiles existed belong to the first profile
+                c.execute("INSERT OR IGNORE INTO profile_repos (profile_id, full_name, added_at) "
+                          "SELECT ?, full_name, added_at FROM repos", (profile_id,))
+        return self.get_profile(profile_id)  # type: ignore[return-value]
+
+    def list_profiles(self) -> List[Dict[str, Any]]:
+        with self._conn() as c:
+            return [dict(r) for r in c.execute(f"SELECT {PROFILE_PUBLIC} FROM profiles "
+                                               "ORDER BY last_used_at DESC, id DESC")]
+
+    def get_profile(self, profile_id: int) -> Optional[Dict[str, Any]]:
+        with self._conn() as c:
+            row = c.execute(f"SELECT {PROFILE_PUBLIC} FROM profiles WHERE id = ?", (int(profile_id),)).fetchone()
+            return dict(row) if row else None
+
+    def profile_secret(self, profile_id: int) -> Optional[Tuple[str, bytes]]:
+        """(token_sha256, token_encrypted) for building the profile's GitHub client."""
+        with self._conn() as c:
+            row = c.execute("SELECT token_sha256, token_encrypted FROM profiles WHERE id = ?",
+                            (int(profile_id),)).fetchone()
+            return (row["token_sha256"], bytes(row["token_encrypted"])) if row else None
+
+    def touch_profile(self, profile_id: int) -> None:
+        with self._conn() as c:
+            c.execute("UPDATE profiles SET last_used_at = ? WHERE id = ?", (now_iso(), int(profile_id)))
+
+    def delete_profile(self, profile_id: int) -> bool:
+        with self._conn() as c:
+            c.execute("DELETE FROM profile_repos WHERE profile_id = ?", (int(profile_id),))
+            return c.execute("DELETE FROM profiles WHERE id = ?", (int(profile_id),)).rowcount > 0
 
     # ------------------------------------------------------------------ reviews
     def save_review(self, repo: str, pr_number: int, head_sha: str, rules_hash: str, status: str,

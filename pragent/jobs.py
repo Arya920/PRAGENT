@@ -19,12 +19,13 @@ MAX_KEPT_JOBS = 200
 
 
 class Job:
-    def __init__(self, repo: str, number: int, force: bool, tracer: Tracer):
+    def __init__(self, repo: str, number: int, force: bool, tracer: Tracer, deps: Optional[Deps] = None):
         self.id = tracer.job_id
         self.repo = repo
         self.number = number
         self.force = force
         self.tracer = tracer
+        self.deps = deps
         self.status = "queued"
         self.created_at = now_iso()
         self.started_at: Optional[str] = None
@@ -68,16 +69,17 @@ class JobManager:
         self._queue.put(None)
 
     # ------------------------------------------------------------------ public
-    def submit(self, repo: str, number: int, force: bool = False) -> Job:
+    def submit(self, repo: str, number: int, force: bool = False, deps: Optional[Deps] = None) -> Job:
+        """Queue a review. `deps` carries the caller's GitHub client; defaults to the factory's."""
         with self._lock:
             active = self._active_locked(repo, number)
             if active:
                 return active
-            deps = self._deps_factory()
+            deps = deps or self._deps_factory()
             tracer = Tracer(uuid.uuid4().hex[:12], store=deps.store,
                             model=deps.llm.model if deps.llm else "none",
                             provider=deps.llm.provider if deps.llm else "none")
-            job = Job(repo, number, force, tracer)
+            job = Job(repo, number, force, tracer, deps)
             self._jobs[job.id] = job
             while len(self._jobs) > MAX_KEPT_JOBS:
                 oldest_id = next(iter(self._jobs))
@@ -143,7 +145,7 @@ class JobManager:
         job.started_at = now_iso()
         job.tracer.event("job", {"status": "running", "repo": job.repo, "pr": job.number, "force": job.force})
         try:
-            deps = self._deps_factory()
+            deps = job.deps or self._deps_factory()
             job.review_id = self._runner(deps, job.repo, job.number, job.tracer, force=job.force,
                                          on_partial=lambda p: job.partial.update(p))
             job.status = "done"

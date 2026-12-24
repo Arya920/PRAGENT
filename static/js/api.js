@@ -28,10 +28,17 @@ export async function api(path, { method = "GET", body } = {}) {
   }
   if (!resp.ok) {
     const err = (data && data.error) || {};
-    throw new ApiError(resp.status, err.code || `http_${resp.status}`, err.message || `Request failed (HTTP ${resp.status}).`);
+    const error = new ApiError(resp.status, err.code || `http_${resp.status}`, err.message || `Request failed (HTTP ${resp.status}).`);
+    if (resp.status === 401 && SIGNED_OUT_CODES.has(error.code)) {
+      window.dispatchEvent(new CustomEvent("pragent:signed-out", { detail: { code: error.code, message: error.message } }));
+    }
+    throw error;
   }
   return data;
 }
+
+// The server answers these when the session has ended; app.js then shows the sign-in page.
+const SIGNED_OUT_CODES = new Set(["login_required", "token_unreadable"]);
 
 export function repoPath(fullName) {
   const [owner, repo] = String(fullName).split("/");
@@ -40,6 +47,12 @@ export function repoPath(fullName) {
 
 export const endpoints = {
   config: () => api("/config"),
+  session: () => api("/session"),
+  signIn: (body) => api("/session", { method: "POST", body }),
+  resume: (profileId) => api("/session/resume", { method: "POST", body: { profile_id: profileId } }),
+  signOut: () => api("/session", { method: "DELETE" }),
+  profiles: () => api("/profiles"),
+  forgetProfile: (profileId) => api(`/profiles/${Number(profileId)}`, { method: "DELETE" }),
   githubRepos: (owner) => api(`/github/repos${owner ? `?owner=${encodeURIComponent(owner)}` : ""}`),
   repos: () => api("/repos"),
   addRepo: (fullName) => api("/repos", { method: "POST", body: { full_name: fullName } }),

@@ -69,13 +69,12 @@ class Settings:
         return bool(self.llm_base_url and self.llm_model) and (not self.llm_needs_key or bool(self.llm_api_key))
 
     def messages(self) -> List[str]:
-        """Human-readable notes about missing configuration (never includes values)."""
+        """Human-readable notes about missing configuration (never includes values).
+
+        The GitHub token is not checked here: it comes from the signed-in profile (GITHUB_TOKEN in .env is only
+        offered as a shortcut on the sign-in page).
+        """
         notes = []
-        if not self.github_token:
-            notes.append(
-                "GITHUB_TOKEN is not set: only public repositories work, at GitHub's low anonymous rate "
-                "limit (60 requests/hour), and 'My repositories' cannot be listed."
-            )
         if not self.llm_ready:
             if self.llm_needs_key and not self.llm_api_key:
                 notes.append(
@@ -91,7 +90,7 @@ class Settings:
 
     def key_status(self) -> Dict[str, object]:
         return {
-            "github_token_present": bool(self.github_token),
+            "env_token_available": bool(self.github_token),
             "llm": {
                 "provider": self.llm_provider,
                 "model": self.llm_model,

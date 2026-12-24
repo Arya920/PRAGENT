@@ -165,12 +165,13 @@ class GitHubClient:
             if reset and reset.isdigit():
                 reset_at = datetime.fromtimestamp(int(reset))
             when = reset_at.strftime("%H:%M") if reset_at else "later"
-            hint = "" if self._token else " Add a GITHUB_TOKEN to .env for a much higher limit."
+            hint = "" if self._token else " Sign in with a GitHub token for a much higher limit."
             return GitHubError(429, "github_rate_limited",
                                f"GitHub API rate limit reached. It resets at {when} (local time).{hint}", reset_at)
         if status == 401:
             return GitHubError(401, "github_unauthorized",
-                               "GitHub rejected the token (401). Check that GITHUB_TOKEN is valid and not expired.")
+                               "GitHub rejected the token (401). It may be expired or revoked. Sign out and sign in "
+                               "again with a new token.")
         if status == 403:
             return GitHubError(403, "github_forbidden",
                                "GitHub refused access (403). The token may lack read access to 'Contents' or "
@@ -199,6 +200,14 @@ class GitHubClient:
             url = match.group(1) if match else None
             query = None  # the next link already carries the query string
         return items
+
+    # ------------------------------------------------------------------ account
+    def get_user(self) -> Dict[str, Any]:
+        """The account that owns the token (used to validate a token at sign-in)."""
+        if not self._token:
+            raise GitHubError(401, "github_token_missing", "A GitHub token is required.")
+        u = self._get("/user") or {}
+        return {"login": u.get("login") or "", "name": u.get("name") or "", "avatar_url": u.get("avatar_url") or ""}
 
     # ------------------------------------------------------------------ repository
     def get_repo(self, full_name: str) -> Dict[str, Any]:
@@ -232,8 +241,8 @@ class GitHubClient:
     def list_accessible_repos(self) -> List[Dict[str, Any]]:
         if not self._token:
             raise GitHubError(401, "github_token_missing",
-                              "Listing your repositories needs a GITHUB_TOKEN in .env. You can still add a public "
-                              "repository by name or browse an owner's public repositories.")
+                              "Listing your repositories needs a GitHub token. Sign in with one, or browse an "
+                              "owner's public repositories instead.")
         repos = self._paginate("/user/repos", {"sort": "updated", "affiliation": "owner,collaborator,organization_member"},
                                max_pages=5)
         return [self._repo_summary(r) for r in repos]

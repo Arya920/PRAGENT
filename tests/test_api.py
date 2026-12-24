@@ -1,23 +1,73 @@
+import sqlite3
+
 import pytest
 
 from pragent.app import create_app
 from pragent.store import Store
+from tests.conftest import make_settings
+from tests.fixtures.record_github import FakeResponse
 from tests.fixtures.ticketdesk import replay_github, ticketdesk_llm
 
 BASE = "/api/v1/repos/Arya920/ticketdesk"
+TOKEN = "ghp_" + "a" * 36
+TOKEN2 = "github_pat_" + "b" * 40
+ACCOUNTS = {TOKEN: "Arya920", TOKEN2: "priya-dev"}
 
 
 @pytest.fixture
-def app(settings, tmp_path):
-    app = create_app(settings, github=replay_github(spec_rules=True), llm=ticketdesk_llm(),
-                     store=Store(tmp_path / "api.db"), start_jobs=True)
+def revoked():
+    return set()
+
+
+@pytest.fixture
+def github_factory(revoked):
+    """Replayed TicketDesk data; GET /user answers for the tokens in ACCOUNTS unless revoked."""
+    def factory(token):
+        client = replay_github(spec_rules=True)
+        client._token = token
+
+        def user(_key):
+            if token in ACCOUNTS and token not in revoked:
+                return FakeResponse(200, {"login": ACCOUNTS[token], "name": None,
+                                          "avatar_url": "https://avatars.githubusercontent.com/u/1"})
+            return FakeResponse(401, {"message": "Bad credentials"})
+        client.session.overrides["https://api.github.com/user"] = user
+        return client
+    return factory
+
+
+def db_exec(path, sql, args=()):
+    db = sqlite3.connect(str(path))
+    try:
+        rows = db.execute(sql, args).fetchall()
+        db.commit()
+        return rows
+    finally:
+        db.close()
+
+
+def make_app(settings, tmp_path, github_factory):
+    return create_app(settings, github_factory=github_factory, llm=ticketdesk_llm(),
+                      store=Store(tmp_path / "api.db"), start_jobs=True)
+
+
+@pytest.fixture
+def app(settings, tmp_path, github_factory):
+    app = make_app(settings, tmp_path, github_factory)
     yield app
     app.config["PRAGENT_JOBS"].stop()
 
 
 @pytest.fixture
-def client(app):
+def anon(app):
     return app.test_client()
+
+
+@pytest.fixture
+def client(app):
+    c = app.test_client()
+    assert c.post("/api/v1/session", json={"name": "Arya", "token": TOKEN}).status_code == 200
+    return c
 
 
 def run_review(app, client, number, force=False):
@@ -31,7 +81,8 @@ def run_review(app, client, number, force=False):
 def test_health_config_and_error_shape(client):
     assert client.get("/api/v1/health").json["status"] == "ok"
     config = client.get("/api/v1/config").json
-    assert config["github_token_present"] is False and config["llm_active"] is True
+    assert config["github_token_present"] is True and config["llm_active"] is True
+    assert config["env_token_available"] is False
     assert "api_key" not in str({k: v for k, v in config["llm"].items() if k != "api_key_env"
                                  and k != "api_key_present"})
     missing = client.get("/api/v1/nope")
@@ -109,3 +160,89 @@ def test_frontend_is_served_with_csp(client):
     assert "script-src 'self'" in page.headers["Content-Security-Policy"]
     js = client.get("/static/js/app.js")
     assert js.status_code == 200 and "javascript" in js.headers["Content-Type"]
+
+
+def test_api_requires_sign_in(anon):
+    assert anon.get("/api/v1/health").status_code == 200
+    assert anon.get("/api/v1/config").json["github_token_present"] is False
+    assert anon.get("/api/v1/session").json == {"user": None}
+    for path in ("/api/v1/repos", f"{BASE}/pulls", "/api/v1/github/repos"):
+        res = anon.get(path)
+        assert res.status_code == 401 and res.json["error"]["code"] == "login_required", path
+    assert anon.get("/api/v1/nope").status_code == 404
+
+
+def test_sign_in_validates_and_encrypts_the_token(anon, tmp_path):
+    def sign_in(**body):
+        return anon.post("/api/v1/session", json=body)
+    assert sign_in(name=" ", token=TOKEN).json["error"]["code"] == "invalid_name"
+    assert sign_in(name="Arya", token="hunter2").json["error"]["code"] == "invalid_token"
+    rejected = sign_in(name="Arya", token="ghp_" + "z" * 36)
+    assert rejected.status_code == 400 and "GitHub rejected this token" in rejected.json["error"]["message"]
+    assert sign_in(name="Arya", use_env_token=True).json["error"]["code"] == "no_env_token"
+
+    ok = sign_in(name="  Arya   Sen ", token=TOKEN)
+    assert ok.status_code == 200 and ok.json["user"]["name"] == "Arya Sen"
+    assert ok.json["user"]["github_login"] == "Arya920" and TOKEN not in ok.get_data(as_text=True)
+    assert anon.get("/api/v1/session").json["user"]["github_login"] == "Arya920"
+    assert anon.get("/api/v1/repos").status_code == 200
+    listed = anon.get("/api/v1/profiles").json
+    assert [p["name"] for p in listed["profiles"]] == ["Arya Sen"] and TOKEN not in str(listed)
+    assert not any("token" in key for key in listed["profiles"][0])
+
+    raw = (tmp_path / "api.db").read_bytes()
+    assert TOKEN.encode() not in raw   # stored encrypted, never in plain text
+    (sha,), = db_exec(tmp_path / "api.db", "SELECT token_sha256 FROM profiles")
+    assert len(sha) == 64 and sha != TOKEN
+
+
+def test_resume_switch_and_forget_profiles(app, client, revoked, tmp_path, github_factory):
+    client.post("/api/v1/repos", json={"full_name": "Arya920/ticketdesk"})
+    assert client.delete("/api/v1/session").status_code == 204
+    assert client.get("/api/v1/repos").json["error"]["code"] == "login_required"
+
+    priya = client.post("/api/v1/session", json={"name": "Priya", "token": TOKEN2}).json["user"]
+    assert client.get("/api/v1/repos").json["repos"] == []          # saved repositories are per profile
+    client.delete("/api/v1/session")
+
+    profiles = client.get("/api/v1/profiles").json["profiles"]
+    assert [p["name"] for p in profiles] == ["Priya", "Arya"]          # most recently used first
+    arya_id = profiles[1]["id"]
+    assert client.post("/api/v1/session/resume", json={"profile_id": "1"}).status_code == 400
+    resumed = client.post("/api/v1/session/resume", json={"profile_id": arya_id})
+    assert resumed.status_code == 200 and resumed.json["user"]["name"] == "Arya"
+    assert [r["full_name"] for r in client.get("/api/v1/repos").json["repos"]] == ["Arya920/ticketdesk"]
+
+    revoked.add(TOKEN2)
+    expired = client.post("/api/v1/session/resume", json={"profile_id": priya["id"]})
+    assert expired.status_code == 409 and expired.json["error"]["code"] == "token_expired"
+    assert client.get("/api/v1/session").json["user"]["name"] == "Arya"   # a failed resume keeps the session
+
+    db_exec(tmp_path / "api.db", "UPDATE profiles SET token_encrypted = ? WHERE id = ?", (b"garbage", priya["id"]))
+    fresh = make_app(make_settings(tmp_path), tmp_path, github_factory)   # no cached client: must decrypt
+    unreadable = fresh.test_client().post("/api/v1/session/resume", json={"profile_id": priya["id"]})
+    assert unreadable.status_code == 401 and unreadable.json["error"]["code"] == "token_unreadable"
+    fresh.config["PRAGENT_JOBS"].stop()
+
+    assert client.delete(f"/api/v1/profiles/{arya_id}").status_code == 204
+    assert client.get("/api/v1/session").json["user"] is None          # forgetting yourself signs you out
+    assert client.post("/api/v1/session/resume", json={"profile_id": arya_id}).status_code == 404
+    assert client.delete(f"/api/v1/profiles/{arya_id}").status_code == 404
+
+
+def test_sign_in_with_the_env_token(tmp_path, github_factory):
+    app = make_app(make_settings(tmp_path, github_token=TOKEN), tmp_path, github_factory)
+    c = app.test_client()
+    assert c.get("/api/v1/profiles").json["env_token_available"] is True
+    res = c.post("/api/v1/session", json={"name": "Arya", "use_env_token": True})
+    assert res.status_code == 200 and res.json["user"]["github_login"] == "Arya920"
+    app.config["PRAGENT_JOBS"].stop()
+
+
+def test_first_profile_adopts_repositories_saved_before_profiles(tmp_path):
+    store = Store(tmp_path / "old.db")
+    store.upsert_repo("Arya920/ticketdesk", "ok", rules_count=10)
+    first = store.save_profile("Arya", "Arya920", "", "f" * 64, b"x")
+    second = store.save_profile("Priya", "priya-dev", "", "e" * 64, b"y")
+    assert [r["full_name"] for r in store.list_repos(first["id"])] == ["Arya920/ticketdesk"]
+    assert store.list_repos(second["id"]) == []

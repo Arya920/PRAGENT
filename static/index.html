@@ -10,7 +10,8 @@
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
-  <div class="layout">
+  <div id="login-screen" class="login-screen" hidden></div>
+  <div id="app-shell" class="layout" hidden>
     <aside class="sidebar" aria-label="Navigation">
       <a class="brand" href="#/">
         <span class="brand-mark" aria-hidden="true">PR</span>
@@ -32,6 +33,7 @@
       <section class="side-footer" aria-label="Configuration status" id="side-status"></section>
     </aside>
     <main id="main" class="main" tabindex="-1">
+      <div class="topbar"><div id="account" class="account"></div></div>
       <div id="banner" role="status" aria-live="polite"></div>
       <div id="view"></div>
     </main>

@@ -123,3 +123,47 @@ export async function copyText(text) {
     return ok;
   }
 }
+
+export function initials(name) {
+  const parts = String(name || "?").trim().split(/\s+/).filter(Boolean);
+  const first = (parts[0] || "?")[0];
+  const last = parts.length > 1 ? parts[parts.length - 1][0] : "";
+  return (first + last).toUpperCase();
+}
+
+// GitHub avatar when available (CSP allows only avatars.githubusercontent.com), otherwise initials.
+export function avatar(user, size = "") {
+  const cls = `avatar ${size}`.trim();
+  const fallback = h("span", { class: cls, "aria-hidden": "true" }, initials(user && user.name));
+  const url = user && user.avatar_url;
+  if (typeof url !== "string" || !/^https:\/\/avatars\.githubusercontent\.com\//.test(url)) return fallback;
+  const img = h("img", { class: cls, src: url, alt: "", onerror: () => img.replaceWith(fallback) });
+  return img;
+}
+
+let dialogSeq = 0;
+// Modal dialog (native <dialog>: focus trap, Escape to close). Closes on backdrop click or navigation;
+// onDismiss runs only when the user closed it (button, backdrop, Escape), not when navigation did.
+export function openDialog(title, kind, body, { buttonText = "Got it", onDismiss } = {}) {
+  const id = `dialog-title-${++dialogSeq}`;
+  let byNavigation = false;
+  const ok = h("button", { class: "btn", type: "button", onclick: () => dlg.close() }, buttonText);
+  const dlg = h("dialog", { class: `modal ${kind}`, "aria-labelledby": id },
+    h("div", { class: "modal-head" }, h("span", { class: "modal-icon", "aria-hidden": "true" }, "!"), h("h2", { id }, title)),
+    h("div", { class: "modal-body" }, body),
+    h("div", { class: "modal-actions" }, ok));
+  const onHash = () => { byNavigation = true; dlg.close(); };
+  dlg.addEventListener("click", (e) => { if (e.target === dlg) dlg.close(); });
+  // Chromium can ignore Esc on a modal opened after an async load (close-watcher rules), so handle it here.
+  dlg.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.preventDefault(); dlg.close(); } });
+  dlg.addEventListener("close", () => {
+    window.removeEventListener("hashchange", onHash);
+    dlg.remove();
+    if (!byNavigation && onDismiss) onDismiss();
+  });
+  window.addEventListener("hashchange", onHash);
+  document.body.append(dlg);
+  dlg.showModal();
+  ok.focus();
+  return dlg;
+}
