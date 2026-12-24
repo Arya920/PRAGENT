@@ -22,6 +22,7 @@ DROP_REASONS = {
     "quote_mismatch": "Quoted code does not match the line",
     "not_introduced": "Same code already exists before this PR (moved or unchanged)",
     "duplicate": "Duplicate of another finding",
+    "judge_rejected": "The lead reviewer rejected it on a second look",
 }
 
 

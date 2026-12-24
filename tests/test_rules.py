@@ -67,7 +67,7 @@ def test_deterministic_checks_on_bad_pr(spec_rules, pr1_ctxs):
     assert decided == {"API-002", "OBS-001", "TEST-001"}
     got = sorted((f.rule_id, f.line, f.kind) for f in findings)
     assert got == [("API-002", 48, "violation"), ("OBS-001", 50, "violation"), ("TEST-001", 48, "missing")]
-    assert all(f.source == "deterministic" for f in findings)
+    assert all(f.source == "check" for f in findings)
 
 
 def test_deterministic_checks_on_good_pr(spec_rules, pr2_ctxs):

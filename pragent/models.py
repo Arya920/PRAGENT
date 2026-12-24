@@ -23,7 +23,7 @@ class Finding:
     suggestion: str = ""
     severity: str = "medium"
     confidence: str = "high"
-    source: str = "llm"  # "deterministic" or "llm"
+    source: str = "ai"  # "check" (owner's automatic check), "ai", or "check+ai" (both agree)
     kind: str = "violation"  # "violation" or "missing" (e.g. a missing test)
     rule_text: str = ""
     fingerprint: str = ""
@@ -31,6 +31,8 @@ class Finding:
     dismissed: bool = False
     dismiss_reason: str = ""
     note: str = ""
+    status: str = "confirmed"  # "confirmed" or "needs_review" (the agents disagreed or were unsure)
+    review_note: str = ""      # why it needs a human look, or what the lead reviewer said
 
     def finalize_identity(self) -> None:
         norm = normalize_ws(self.quote)

@@ -18,9 +18,9 @@ def test_scores_offline(settings):
                                                          settings))
     summary = summarize(results)
     assert (summary["precision"], summary["recall"]) == (1.0, 1.0)
-    assert (summary["dropped"], summary["raw"]) == (4, 8)
+    assert (summary["dropped"], summary["raw"]) == (3, 10)
     assert (summary["cases_passed"], summary["cases_skipped"]) == (2, 1)
-    assert "hallucination rate 50%" in format_report(results)
+    assert "hallucination rate 30%" in format_report(results)
 
 
 def test_false_positive_lowers_precision(settings):

@@ -1,8 +1,9 @@
-import sqlite3
+﻿import sqlite3
 
 import pytest
 
 from pragent.app import create_app
+from pragent.llm import FakeLLM, Health, LLMError, ModelPool, Pools
 from pragent.store import Store
 from tests.conftest import make_settings
 from tests.fixtures.record_github import FakeResponse
@@ -108,7 +109,7 @@ def test_overview_pulls_and_pull_detail(client):
     overview = client.get(f"{BASE}/overview").json
     assert overview["open_pr_count"] == 2 and overview["rules_count"] == 10
     modes = {r["id"]: r["mode"] for r in overview["rules"]}
-    assert modes["OBS-001"] == "deterministic" and modes["SEC-003"] == "LLM-judged"
+    assert modes["OBS-001"] == "AI + automatic check" and modes["SEC-003"] == "AI"
     assert overview["brief"]["pending"] is True
     assert client.get(f"{BASE}/brief").json["source"] == "llm"
     assert client.get(f"{BASE}/branches").json["branches"]
@@ -120,7 +121,7 @@ def test_overview_pulls_and_pull_detail(client):
 
 def test_review_dismiss_decision_flow(app, client):
     job = run_review(app, client, 1)
-    assert [s["status"] for s in job["steps"]] == ["done"] * 9 and job["partial"]["summary"]
+    assert [s["status"] for s in job["steps"]] == ["done"] * 5 and job["partial"]["summary"]
     review = client.get(f"/api/v1/reviews/{job['review_id']}").json
     assert review["verdict"]["code"] == "changes_requested" and review["stale"] is False
     assert "all_findings" not in review and len(review["findings"]) == 4
@@ -246,3 +247,44 @@ def test_first_profile_adopts_repositories_saved_before_profiles(tmp_path):
     second = store.save_profile("Priya", "priya-dev", "", "e" * 64, b"y")
     assert [r["full_name"] for r in store.list_repos(first["id"])] == ["Arya920/ticketdesk"]
     assert store.list_repos(second["id"]) == []
+
+
+def test_models_page_lists_roles_states_and_tests_each_model(settings, tmp_path, github_factory):
+    health = Health()
+    good = FakeLLM(lambda m, p: "OK", model="good", provider="openrouter")
+    gone = FakeLLM(lambda m, p: LLMError("llm_model_unavailable", "nvidia:gone is not available on this account."),
+                   model="gone", provider="nvidia")
+    pools = Pools(master=ModelPool([gone, good], health, name="master"), workers=ModelPool([good], health),
+                  health=health, clients={})
+    app = create_app(settings, github_factory=github_factory, llm=pools, store=Store(tmp_path / "m.db"),
+                     start_jobs=False)
+    c = app.test_client()
+    c.post("/api/v1/session", json={"name": "Arya", "token": TOKEN})
+    models = {m["label"]: m for m in c.get("/api/v1/models").json["models"]}
+    assert models["openrouter:good"]["roles"] == ["master", "worker"] and models["nvidia:gone"]["roles"] == ["master"]
+    assert {m["state"] for m in models.values()} == {"ready"}
+    checked = c.post("/api/v1/models/check").json
+    assert (checked["working"], checked["tested"]) == (1, 2)
+    states = {m["label"]: m for m in checked["models"]}
+    assert states["nvidia:gone"]["state"] == "unavailable"
+    error = states["nvidia:gone"]["test"]["error"]
+    assert error["title"] and error["hints"] and states["openrouter:good"]["test"]["ok"] is True
+
+
+def test_cancel_a_queued_job_and_errors_are_explained(settings, tmp_path, github_factory):
+    app = create_app(settings, github_factory=github_factory, llm=ticketdesk_llm(), store=Store(tmp_path / "c.db"),
+                     start_jobs=False)
+    c = app.test_client()
+    c.post("/api/v1/session", json={"name": "Arya", "token": TOKEN})
+    job_id = c.post(f"{BASE}/pulls/1/review", json={}).json["job_id"]
+    cancelled = c.post(f"/api/v1/jobs/{job_id}/cancel").json
+    assert cancelled["status"] == "cancelled" and cancelled["error"]["title"]
+    assert c.post("/api/v1/jobs/nope/cancel").json["error"]["code"] == "job_not_found"
+
+    jobs = app.config["PRAGENT_JOBS"]
+    missing = jobs.submit("Arya920/ticketdesk", 999)
+    jobs.run_job(missing)
+    snap = jobs.get(missing.id)
+    assert snap["status"] == "failed"
+    assert set(snap["error"]) >= {"code", "title", "message", "hints"} and snap["error"]["title"]
+    assert snap["activity"][-1]["kind"] == "error"

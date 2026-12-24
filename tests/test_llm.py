@@ -2,10 +2,14 @@ from datetime import datetime, timezone
 
 import pytest
 
-from pragent.llm import (FakeLLM, LLMError, LLMJSONError, OpenAICompatibleClient, RateLimitError, extract_json,
-                         parse_wait_seconds)
+from pragent.config import Settings, parse_model_specs
+from pragent.llm import (FakeLLM, Health, LLMError, LLMJSONError, ModelPool, OpenAICompatibleClient, RateLimitError,
+                         build_pools, extract_json, parse_wait_seconds, ping)
 from pragent.store import Store
 from tests.fixtures.record_github import FakeResponse
+
+PROVIDERS = {"nvidia": {"base_url": "https://n/v1", "key_env": "TEST_NV_KEY", "rpm": 35, "limit_scope": "account"},
+             "openrouter": {"base_url": "https://o/v1", "key_env": "TEST_OR_KEY"}}
 
 
 @pytest.mark.parametrize("text", [
@@ -23,21 +27,12 @@ def test_extract_json_rejects_non_objects():
         extract_json("no json here [1, 2]")
 
 
-def test_llm_config_message_names_the_missing_piece():
-    from tests.conftest import make_settings
-    missing_key = make_settings(llm_base_url="https://x/v1", llm_api_key_env="NVIDIA_API_KEY").messages()
-    assert any(m.startswith("NVIDIA_API_KEY is not set") for m in missing_key)
-    no_provider = make_settings().messages()
-    assert any("BASE_URL / MODEL in pragent/llm_provider.py" in m for m in no_provider)
-    assert not any(m.startswith(" is not set") for m in no_provider)
-
-
 def test_complete_json_repairs_once():
-    replies = iter(["I think there are no findings.", '{"action": "final", "findings": []}'])
+    replies = iter(["I think there are no findings.", '{"tool": "finish", "args": {"results": []}}'])
     llm = FakeLLM(lambda messages, purpose: next(replies))
-    data, results = llm.complete_json([{"role": "user", "content": "x"}], purpose="review")
-    assert data["action"] == "final"
-    assert [r.purpose for r in results] == ["review", "review:repair"]
+    data, results = llm.complete_json([{"role": "user", "content": "x"}], purpose="check:T1")
+    assert data["tool"] == "finish"
+    assert [r.purpose for r in results] == ["check:T1", "check:T1:repair"]
 
 
 def test_parse_wait_seconds():
@@ -45,9 +40,11 @@ def test_parse_wait_seconds():
     now = datetime(2024, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
     assert parse_wait_seconds({"retry-after": "Mon, 01 Jan 2024 12:00:30 GMT"}, now=now) == 30
     assert parse_wait_seconds({"x-ratelimit-reset-tokens": "2m3.5s", "x-ratelimit-reset-requests": "150ms"}) == 123.5
+    assert parse_wait_seconds({"X-RateLimit-Reset": str(int((now.timestamp() + 45) * 1000))}, now=now) == 45
     assert parse_wait_seconds({}) is None
 
 
+# --------------------------------------------------------------------------- one provider client
 class FakePost:
     def __init__(self, responses):
         self.responses = list(responses)
@@ -78,12 +75,25 @@ def test_retry_after_then_success_and_token_accounting():
     assert sleeps == [3.0] and session.calls == 2
 
 
-def test_wait_over_cap_stops_with_retry_time():
+def test_long_rate_limit_fails_fast_with_free_again_time():
     client, _, sleeps = make_client([FakeResponse(429, {}, headers={"Retry-After": "3600"})], wait_cap=120)
     with pytest.raises(RateLimitError) as err:
         client.complete([{"role": "user", "content": "hi"}])
-    assert err.value.retry_at is not None and "retry at" in err.value.message
+    assert err.value.retry_at is not None and "free again at" in err.value.message
     assert sleeps == []
+
+
+def test_http_errors_become_plain_codes():
+    gone = FakeResponse(404, {"error": {"message": "Function 'abc': Not found for account 'xyz'"}})
+    client, _, _ = make_client([gone, FakeResponse(401, {"error": {"message": "bad"}}),
+                                FakeResponse(200, {"error": {"code": 429, "message": "free-models-per-day"}})])
+    codes = []
+    for _ in range(3):
+        with pytest.raises(LLMError) as err:
+            client.complete([{"role": "user", "content": "x"}])
+        codes.append(err.value.code)
+        assert "xyz" not in err.value.message                       # account ids never reach the UI
+    assert codes == ["llm_model_unavailable", "llm_auth", "llm_rate_limited"]
 
 
 def test_cache_hit_skips_the_provider():
@@ -96,17 +106,153 @@ def test_cache_hit_skips_the_provider():
     assert session.calls == 1
 
 
-def test_reasoning_is_stripped_and_auth_errors_are_clear():
-    client, _, _ = make_client([ok("<think>hmm</think>answer"), FakeResponse(401, {"error": {"message": "bad"}})])
+def test_reasoning_is_stripped_and_empty_answers_are_errors():
+    client, _, _ = make_client([ok("<think>hmm</think>answer"),
+                                FakeResponse(200, {"choices": [{"message": {"content": "<think>x</think>"},
+                                                                "finish_reason": "length"}]})])
     assert client.complete([{"role": "user", "content": "a"}]).text == "answer"
     with pytest.raises(LLMError) as err:
         client.complete([{"role": "user", "content": "b"}])
-    assert err.value.code == "llm_auth"
+    assert err.value.code == "llm_empty" and "thinking" in err.value.message
 
 
 def test_client_side_rpm_guard_refuses_long_waits():
     client, _, _ = make_client([ok(), ok()], limits={"rpm": 1}, wait_cap=10)
-    client._clock = lambda: 1000.0
     client.complete([{"role": "user", "content": "a"}])
     with pytest.raises(RateLimitError):
         client.complete([{"role": "user", "content": "b"}])
+
+
+# --------------------------------------------------------------------------- pool: failover and health
+class Clock:
+    def __init__(self):
+        self.now = 1_000_000.0
+        self.slept = []
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.now += seconds
+
+
+def fake(model, reply, provider="nvidia"):
+    return FakeLLM(lambda m, p: reply() if callable(reply) else reply, model=model, provider=provider)
+
+
+def pool_of(clients, clock=None, **kw):
+    clock = clock or Clock()
+    return ModelPool(clients, Health(clock), sleep=clock.sleep, clock=clock, **kw), clock
+
+
+MSG = [{"role": "user", "content": "hi"}]
+
+
+def test_pool_fails_over_and_remembers_a_missing_model():
+    gone = fake("gone", LLMError("llm_model_unavailable", "nvidia:gone is not available on this account."))
+    good = fake("good", {"ok": True}, provider="openrouter")
+    pool, _ = pool_of([gone, good])
+    events = []
+    data, results = pool.bind(on_event=lambda k, t: events.append((k, t))).complete_json(MSG, purpose="plan")
+    assert data == {"ok": True} and results[0].model == "good"
+    assert events and events[0][0] == "switch" and "nvidia:gone" in events[0][1]
+    pool.complete_json(MSG)
+    assert len(gone.calls) == 1                                   # disabled: not tried again
+    assert pool.health.describe(gone)["state"] == "unavailable"
+    assert pool.model == "good"
+
+
+def test_auth_failure_disables_every_model_of_that_provider():
+    bad = fake("a", LLMError("llm_auth", "nvidia:a: the provider rejected the API key (HTTP 401)."))
+    sibling = fake("b", {"ok": 1})
+    other = fake("c", {"ok": 2}, provider="openrouter")
+    pool, _ = pool_of([bad, sibling, other])
+    assert pool.complete_json(MSG)[0] == {"ok": 2}
+    assert sibling.calls == [] and pool.health.check(sibling)[0] == "disabled"
+
+
+def test_short_cooldown_is_waited_out_and_long_one_fails_with_a_time():
+    clock = Clock()
+    replies = iter([RateLimitError("busy", retry_at=clock.now + 10), {"ok": True}])
+    flaky = fake("flaky", lambda: next(replies))
+    pool, _ = pool_of([flaky], clock)
+    with pytest.raises(LLMError) as err:
+        pool.complete_json(MSG)
+    assert err.value.code == "llm_rate_limited"
+    events = []
+    assert pool.bind(on_event=lambda k, t: events.append(k)).complete_json(MSG)[0] == {"ok": True}
+    assert "wait" in events and sum(clock.slept) >= 10
+
+    daily = fake("daily", RateLimitError("used up its daily free limit", retry_at=clock.now + 7200))
+    pool2, _ = pool_of([daily], clock)
+    with pytest.raises(LLMError):
+        pool2.complete_json(MSG)
+    with pytest.raises(RateLimitError) as err:
+        pool2.complete_json(MSG)
+    assert "free again around" in err.value.message and len(daily.calls) == 1
+
+
+def test_two_timeouts_cool_a_model_down():
+    slow = fake("slow", LLMError("llm_timeout", "nvidia:slow did not answer within 120 seconds."))
+    backup = fake("backup", {"ok": True}, provider="openrouter")
+    pool, _ = pool_of([slow, backup])
+    pool.complete_json(MSG)
+    assert pool.health.check(slow)[0] == "ok"
+    pool.complete_json(MSG)
+    assert pool.health.check(slow)[0] == "cooling"
+    pool.complete_json(MSG)
+    assert len(slow.calls) == 2
+
+
+def test_cancel_and_deadline_stop_without_blaming_the_model():
+    model = fake("m", {"ok": True})
+    pool, clock = pool_of([model])
+    with pytest.raises(LLMError) as err:
+        pool.bind(should_stop=lambda: "cancelled").complete_json(MSG)
+    assert err.value.code == "cancelled"
+    with pytest.raises(LLMError) as err:
+        pool.bind(deadline=clock.now + 2).complete_json(MSG)
+    assert err.value.code == "review_deadline"
+    assert model.calls == [] and pool.health.describe(model)["failures"] == 0
+
+
+def test_rotate_spreads_workers_over_models():
+    a, b = fake("a", {"m": "a"}), fake("b", {"m": "b"})
+    pool, _ = pool_of([a, b])
+    assert pool.bind(rotate=1).complete_json(MSG)[0] == {"m": "b"}
+
+
+def test_ping_reports_failures_as_data():
+    assert ping(fake("ok", "OK"))["ok"] is True
+    out = ping(fake("x", LLMError("llm_model_unavailable", "nvidia:x is not available on this account.")))
+    assert (out["ok"], out["code"]) == (False, "llm_model_unavailable")
+
+
+# --------------------------------------------------------------------------- config
+def test_model_specs_keep_colons_skip_bad_entries_and_need_keys(monkeypatch):
+    monkeypatch.setenv("TEST_NV_KEY", "nvapi-real")
+    monkeypatch.setenv("TEST_OR_KEY", "your_openrouter_key_here")
+    errors = []
+    specs = parse_model_specs(["nvidia:qwen/q", "openrouter:qwen/qwen3-coder:free", "nope:x", "nvidia:qwen/q"],
+                              PROVIDERS, errors)
+    assert [s.label for s in specs] == ["nvidia:qwen/q", "openrouter:qwen/qwen3-coder:free"]
+    assert [s.ready for s in specs] == [True, False]               # placeholder key counts as missing
+    assert len(errors) == 1 and "'nope:x'" in errors[0]
+    assert "nvapi-real" not in repr(specs[0]) and "api_key" not in specs[0].public()
+
+
+def test_settings_messages_and_pool_fallback(monkeypatch):
+    monkeypatch.setenv("TEST_NV_KEY", "nvapi-real")
+    monkeypatch.delenv("TEST_OR_KEY", raising=False)
+    assert any("pragent/llm_provider.py" in m for m in Settings(github_token=None).messages())
+    errors = []
+    master = parse_model_specs(["openrouter:big"], PROVIDERS, errors)
+    workers = parse_model_specs(["nvidia:small"], PROVIDERS, errors)
+    settings = Settings(github_token=None, master_models=master, worker_models=workers)
+    assert any("No master model has its API key" in m for m in settings.messages())
+    pools = build_pools(settings)
+    assert pools.master.labels == ["nvidia:small"] and pools.workers.labels == ["nvidia:small"]
+    none_ready = Settings(github_token=None, master_models=master)
+    assert any(m.startswith("No AI model is ready: add TEST_OR_KEY") for m in none_ready.messages())
+    assert build_pools(none_ready).master is None

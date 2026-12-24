@@ -5,10 +5,11 @@ import { h, replace, badge, loading, emptyState, errorBox, alertBox, relTime, fu
 const EXAMPLE_RULES = "https://github.com/Arya920/ticketdesk/blob/main/RULES.yaml";
 
 const VERDICT_BADGE = {
-  changes_requested: ["Changes requested", "bad"],
-  comments_only: ["Comments only", "warn"],
-  clean: ["No violations", "ok"],
-  incomplete: ["Incomplete", ""],
+  changes_requested: ["Changes needed", "bad"],
+  needs_review: ["Needs your check", "warn"],
+  comments_only: ["Minor issues", "warn"],
+  clean: ["Follows the rules", "ok"],
+  incomplete: ["Partly checked", ""],
   no_rules: ["Summary only", "info"],
 };
 
@@ -169,7 +170,8 @@ export function renderOverview(view, ctx, fullName) {
             h("td", { class: "mono nowrap" }, r.id),
             h("td", {}, badge(r.severity, r.severity)),
             h("td", {}, h("div", {}, r.rule), h("div", { class: "muted small mono" }, (r.paths || []).join(", "))),
-            h("td", {}, badge(r.mode === "deterministic" ? "Code check" : "AI judgment", r.mode === "deterministic" ? "info" : "brown"))))))));
+            h("td", {}, badge(r.deterministic ? "AI + automatic check" : "AI", r.deterministic ? "info" : "brown",
+              r.deterministic ? "The owner's automatic check runs first; the AI also reads the change" : "Judged by the AI reviewers"))))))));
       }
     } catch (err) {
       if (!ctx.alive()) return;

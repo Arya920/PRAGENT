@@ -13,7 +13,7 @@ from pathlib import Path
 
 from ..config import enable_system_certificates, load_settings
 from ..github_client import GitHubClient
-from ..llm import build_llm
+from ..llm import build_pools
 from ..pipeline import Deps
 from ..store import Store
 from . import GOLDEN_FILE, format_report, load_golden, run_eval
@@ -45,18 +45,18 @@ def main(argv=None) -> int:
         header = "Offline evaluation (recorded GitHub data, scripted LLM, spec RULES.yaml with check hints)"
     else:
         enable_system_certificates()
-        llm = build_llm(settings, cache=store)
-        if llm is None:
-            missing = (f"{settings.llm_api_key_env} in .env" if settings.llm_needs_key and not settings.llm_api_key
-                       else "BASE_URL / MODEL in pragent/llm_provider.py")
-            print(f"No LLM configured ({missing}). Set it, or run with --offline.", file=sys.stderr)
+        pools = build_pools(settings, cache=store)
+        if pools.master is None:
+            missing = " or ".join(settings.missing_keys()) or "models in pragent/llm_provider.py"
+            print(f"No AI model is ready (add {missing} to .env). Set it, or run with --offline.", file=sys.stderr)
             return 2
         gh = GitHubClient(token=settings.github_token)
 
         def factory(case):
-            return Deps(gh, llm, store, settings)
+            return Deps(gh, pools.master, store, settings, workers=pools.workers)
 
-        header = f"Live evaluation with {settings.llm_provider} / {settings.llm_model}"
+        header = (f"Live evaluation: master {', '.join(pools.master.labels)}; "
+                  f"workers {', '.join(pools.workers.labels if pools.workers else pools.master.labels)}")
 
     results = run_eval(cases, factory)
     print(format_report(results, header))

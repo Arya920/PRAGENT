@@ -7,7 +7,6 @@ gate has something to drop. It is a test double, not a measurement of any real m
 
 from __future__ import annotations
 
-import json
 import re
 from typing import Any, Dict, List
 
@@ -45,13 +44,18 @@ def replay_github(spec_rules: bool = False) -> GitHubClient:
     return GitHubClient(token=None, session=replay_session(spec_rules))
 
 
-def _added_lines(prompt: str) -> Dict[int, str]:
-    return {int(m.group(1)): m.group(2) for m in re.finditer(r"^L(\d+) \+ (.*)$", prompt, re.M)}
+def _file_lines(prompt: str) -> Dict[str, Dict[int, str]]:
+    """path -> {line number: added code} from the 'FILE: path (status)' blocks of a worker task prompt."""
+    out: Dict[str, Dict[int, str]] = {}
+    blocks = re.split(r"^FILE: (\S+) \(\w+\)$", prompt, flags=re.M)
+    for path, body in zip(blocks[1::2], blocks[2::2]):
+        out[path] = {int(m.group(1)): m.group(2) for m in re.finditer(r"^L(\d+) \+ (.*)$", body, re.M)}
+    return out
 
 
-def _rules_to_check(prompt: str) -> List[str]:
-    section = prompt.split("RULES TO CHECK FOR THIS FILE:", 1)[-1].split("ALREADY REPORTED", 1)[0]
-    return re.findall(r"^- ([A-Za-z0-9_.-]+) \[", section, re.M)
+def _task_rules(prompt: str) -> List[str]:
+    section = prompt.split("TASK ", 1)[-1].split("OWNER CHECK HITS", 1)[0]
+    return re.findall(r"^- ([A-Za-z0-9_.-]+) \[\w+\]: ", section, re.M)
 
 
 def _find(lines: Dict[int, str], needle: str):
@@ -104,7 +108,6 @@ SUMMARY_GOOD = {
 
 def ticketdesk_llm(hallucinate: bool = True, use_tools: bool = True) -> FakeLLM:
     def handler(messages, purpose):
-        prompt = messages[-1]["content"]
         everything = "\n".join(m["content"] for m in messages)
         bad_pr = '@app.delete("/tickets/' in everything
         if purpose.startswith("brief"):
@@ -112,20 +115,34 @@ def ticketdesk_llm(hallucinate: bool = True, use_tools: bool = True) -> FakeLLM:
         if purpose.startswith("summary"):
             return SUMMARY_BAD if bad_pr else SUMMARY_GOOD
         if purpose.startswith("plan"):
-            return {"files": {}, "context_files": ["tests/test_api.py", "does/not/exist.py"]}
-        if not purpose.startswith("review"):
+            listed = re.findall(r"^- ([A-Za-z0-9_.-]+) \[\w+\] files: ([^;\n]+)", messages[-1]["content"], re.M)
+            checks = [{"rule_id": rid, "files": [p.strip() for p in files.split(",")], "focus": "added lines"}
+                      for rid, files in listed if rid != "SEC-001"]
+            skipped = [{"rule_id": rid, "reason": "The change adds no secrets or credentials."}
+                       for rid, _ in listed if rid == "SEC-001"]
+            return {"thought": "Check the backend rules against the new route.", "checks": checks,
+                    "not_applicable": skipped, "context_files": ["tests/test_api.py", "does/not/exist.py"]}
+        if purpose.startswith("judge"):
+            ids = re.findall(r"^\[(F\d+)\]", messages[-1]["content"], re.M)
+            return {"verdicts": [{"id": i, "decision": "confirm", "reason": "A real violation."} for i in ids],
+                    "recheck": [], "summary": ("The new delete route breaks several rules: it has no API-key "
+                                               "check, the wrong path, a print() and no test.") if ids else
+                    "This PR follows the rules."}
+        if not purpose.startswith("check"):
             return {}
-        first = messages[1]["content"]
-        path = re.search(r"FILE UNDER REVIEW: (\S+)", first).group(1)
-        rules = _rules_to_check(first)
-        lines = _added_lines(first)
-        if use_tools and bad_pr and path == "backend/app.py" and "tool result" not in everything:
-            return json.dumps({"action": "search_repo", "query": "require_api_key"})
-        findings: List[Dict[str, Any]] = []
-        if bad_pr and path == "backend/app.py":
-            route_n, route_q = _find(lines, "@app.delete(")
-            def_n, def_q = _find(lines, "def delete_ticket")
-            print_n, print_q = _find(lines, "print(")
+        task_prompt = messages[1]["content"]
+        rules = _task_rules(task_prompt)
+        files = _file_lines(task_prompt)
+        app_lines = files.get("backend/app.py", {})
+        if use_tools and bad_pr and app_lines and "SEC-003" in rules and "tool result" not in everything:
+            return {"thought": "Is require_api_key defined in the repository?", "tool": "search_code",
+                    "args": {"query": "require_api_key"}}
+        findings: Dict[str, List[Dict[str, Any]]] = {r: [] for r in rules}
+        path = "backend/app.py"
+        if bad_pr and app_lines:
+            route_n, route_q = _find(app_lines, "@app.delete(")
+            def_n, def_q = _find(app_lines, "def delete_ticket")
+            print_n, print_q = _find(app_lines, "print(")
             wanted = [
                 _finding("SEC-003", path, def_n, def_q, "The DELETE route has no @require_api_key decorator.",
                          "Add @require_api_key above def delete_ticket."),
@@ -136,20 +153,26 @@ def ticketdesk_llm(hallucinate: bool = True, use_tools: bool = True) -> FakeLLM:
                 _finding("TEST-001", path, route_n, route_q, "The new route has no test in this PR.",
                          "Add a test in tests/test_api.py."),
             ]
-            findings += [f for f in wanted if f["rule_id"] in rules]
+            for f in wanted:
+                if f["rule_id"] in findings:
+                    findings[f["rule_id"]].append(f)
             if hallucinate:
-                findings += [
-                    _finding("SEC-999", path, def_n, def_q, "Made-up rule.", "n/a"),                      # unknown_rule
-                    _finding("API-001", path, 65, "create_app().run(port=5000)",                          # line_not_added
-                             "Errors are not handled.", "Use error_response."),
-                ]
-                if "SEC-003" in rules:                                                                    # re-anchor, then duplicate
-                    findings.append(_finding("SEC-003", path, (def_n or 0) + 40, def_q, "Missing auth (repeat).",
-                                             "Add @require_api_key."))
-        elif hallucinate and not bad_pr and path == "backend/repository.py":
-            n, _ = _find(lines, "DELETE FROM tickets")
-            findings.append(_finding("SEC-002", path, n, 'f"DELETE FROM tickets WHERE id = {ticket_id}"',  # quote_mismatch
-                                     "SQL built with an f-string.", "Use parameters."))
-        return {"action": "final", "findings": findings, "checked_rules": rules}
+                if "API-001" in findings:                                                         # line_not_added
+                    findings["API-001"].append(_finding("API-001", path, 65, "create_app().run(port=5000)",
+                                                        "Errors are not handled.", "Use error_response."))
+                if "SEC-003" in findings:                                                         # re-anchor, then duplicate
+                    findings["SEC-003"].append(_finding("SEC-003", path, (def_n or 0) + 40, def_q,
+                                                        "Missing auth (repeat).", "Add @require_api_key."))
+        elif hallucinate and not bad_pr and "backend/repository.py" in files and "SEC-002" in findings:
+            n, _ = _find(files["backend/repository.py"], "DELETE FROM tickets")
+            findings["SEC-002"].append(_finding("SEC-002", "backend/repository.py", n,                   # quote_mismatch
+                                                'f"DELETE FROM tickets WHERE id = {ticket_id}"',
+                                                "SQL built with an f-string.", "Use parameters."))
+        results = [{"rule_id": rid, "status": "fail" if found else "pass",
+                    "reason": "Violations found." if found else "The added code follows this rule.",
+                    "findings": found} for rid, found in findings.items()]
+        if hallucinate and bad_pr:
+            results.append({"rule_id": "SEC-999", "status": "fail", "reason": "Made-up rule.", "findings": []})
+        return {"thought": "Checked the added lines.", "tool": "finish", "args": {"results": results}}
 
     return FakeLLM(handler)

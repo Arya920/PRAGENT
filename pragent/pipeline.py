@@ -1,26 +1,41 @@
-"""The review pipeline: one PR in, one verified, persisted review out."""
+"""The review pipeline: one PR in, one verified, persisted review out.
+
+Stages (trace.STEPS):
+  read    - PR, files, RULES.yaml, README; project brief; the AI change summary starts in the background
+  plan    - the owner's automatic checks run; the master model decides which rules matter for this PR
+  check   - worker models check the rules in parallel (ReAct loops with read-only tools), with failover
+  verify  - every finding is verified against the real diff; the master model double-checks AI-only findings
+  verdict - per-rule checklist, verdict and GitHub comment, saved
+"""
 
 from __future__ import annotations
 
+import json
 import logging
 import re
+import threading
+import time
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .agent import FileReview, Plan, RepoTools, make_plan, review_file
+from .agent import ReviewPlan, Task, TaskOutcome, applicable_rules, fallback_plan, judge_findings, make_tasks, \
+    plan_review, run_task
 from .brief import build_brief
 from .checks import run_checks
 from .config import Settings
-from .diff import parse_patch
+from .diff import normalize_ws, parse_patch
+from .errors import CATALOG, describe
 from .github_client import GitHubClient, GitHubError
-from .llm import LLMClient, LLMError, RateLimitError
-from .models import FileCtx, Finding
+from .llm import STOP_CODES, LLMClient, LLMError, ModelPool
+from .models import FileCtx, Finding, short_hash
 from .rules import RuleSet, RulesError, parse_rules, route_rules, rules_hash
 from .store import Store
 from .summary import categorize, change_facts, summarize_pr
+from .tools import ToolBox
 from .trace import Tracer
 from .verdict import finalize
-from .verify import GateInput, verify
+from .verify import DROP_REASONS, GateInput, verify
 
 log = logging.getLogger("pragent.pipeline")
 README_NAMES = ("README.md", "readme.md", "Readme.md", "README.rst", "README.txt", "README")
@@ -28,8 +43,26 @@ _GENERATED = re.compile(r"(\.min\.(js|css)$|\.map$|(^|/)(dist|build|vendor|node_
                         r"\.generated\.|(^|/)generated/)", re.I)
 _LOCKFILES = re.compile(r"(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|poetry\.lock|Pipfile\.lock|"
                         r"Cargo\.lock|Gemfile\.lock|composer\.lock|go\.sum|uv\.lock)$", re.I)
-# Skip reasons that mean "we could not look" (count toward an incomplete review), vs. "nothing to check".
+# Skip reasons that mean "we could not look" (the rule is not checked), vs. "nothing to check".
 GAP_REASONS = ("binary or too large", "patch too large")
+_STATUS_ORDER = {"fail": 0, "uncertain": 1, "pass": 2, "not_applicable": 3}
+_WORDS = {"fail": "failed", "pass": "passed", "not_applicable": "not relevant", "uncertain": "unsure"}
+_LIVE = {"fail": "failed", "pass": "passed", "not_applicable": "not_applicable", "uncertain": "uncertain"}
+
+
+def _title(code: str) -> str:
+    return (CATALOG.get(code) or CATALOG["internal_error"])[0]
+
+
+def _reason(code: str) -> str:
+    """An error title for use mid-sentence: "no AI model could answer", "AI model not available"."""
+    title = _title(code)
+    return title if title.split(" ", 1)[0] in ("AI", "GitHub") else title[:1].lower() + title[1:]
+
+
+def _files_text(paths: List[str], limit: int = 3) -> str:
+    more = len(paths) - limit
+    return ", ".join(paths[:limit]) + (f" and {more} more" if more > 0 else "")
 
 
 class PipelineError(Exception):
@@ -43,9 +76,24 @@ class PipelineError(Exception):
 @dataclass
 class Deps:
     gh: GitHubClient
-    llm: Optional[LLMClient]
+    llm: Optional[LLMClient]               # master: plans the review and double-checks findings
     store: Store
     settings: Settings
+    workers: Optional[LLMClient] = None    # check the rules; the master stands in when not set
+
+    @property
+    def worker_llm(self) -> Optional[LLMClient]:
+        return self.workers or self.llm
+
+
+def _labels(client: Optional[LLMClient]) -> List[str]:
+    if client is None:
+        return []
+    return list(getattr(client, "labels", None) or [client.label])
+
+
+def config_signature(deps: Deps) -> str:
+    return short_hash(json.dumps([_labels(deps.llm), _labels(deps.worker_llm)]))
 
 
 def _read_first(gh: GitHubClient, repo: str, names: Tuple[str, ...], ref: str) -> Optional[str]:
@@ -89,320 +137,636 @@ def build_file_contexts(files: List[Dict[str, Any]], ruleset: Optional[RuleSet],
     return out
 
 
-def compute_coverage(ruleset: RuleSet, files: List[FileCtx], decided: Set[str], plan: Optional[Plan],
-                     reviews: Dict[str, FileReview], failures: Dict[str, str], llm_available: bool,
-                     llm_stop: str, settings: Settings) -> Dict[str, Any]:
-    pairs: List[Tuple[str, str, str, str]] = []  # (path, rule_id, state, reason); state in checked|na|gap|skip
-    for f in files:
-        for rid in f.rule_ids:
-            if not f.reviewable:
-                gap = any(g in f.skip_reason for g in GAP_REASONS)
-                pairs.append((f.path, rid, "gap" if gap else "skip", f.skip_reason))
-            elif rid in decided:
-                pairs.append((f.path, rid, "checked", "deterministic check"))
-            elif not llm_available:
-                pairs.append((f.path, rid, "gap", "LLM not configured (no API key)"))
-            elif plan is not None and rid in plan.excluded.get(f.path, []):
-                pairs.append((f.path, rid, "na", "not applicable to these changes (planner)"))
-            elif f.path in failures:
-                pairs.append((f.path, rid, "gap", failures[f.path]))
-            elif f.path in reviews:
-                checked = reviews[f.path].checked_rules
-                if checked is None or rid in checked:
-                    pairs.append((f.path, rid, "checked", "LLM judgment"))
+def _same_spot(a: Finding, b: Finding) -> bool:
+    if a.rule_id != b.rule_id or a.path != b.path:
+        return False
+    if a.line is not None and a.line == b.line:
+        return True
+    qa, qb = normalize_ws(a.quote), normalize_ws(b.quote)
+    return bool(qa and qb) and (qa in qb or qb in qa)
+
+
+class _Review:
+    def __init__(self, deps: Deps, repo: str, number: int, tracer: Tracer, force: bool,
+                 on_partial: Optional[Callable[[Dict[str, Any]], None]],
+                 should_stop: Optional[Callable[[], Optional[str]]]):
+        self.deps, self.repo, self.number, self.tracer, self.force = deps, repo, number, tracer, force
+        self.gh, self.store, self.settings = deps.gh, deps.store, deps.settings
+        self.on_partial, self.should_stop = on_partial, should_stop
+        self.deadline = time.time() + self.settings.review_deadline_seconds
+        self.sig = config_signature(deps)
+        self.partial: Dict[str, Any] = {}
+        self._partial_lock = threading.Lock()
+        self.master = self._bind(deps.llm)
+        self.ai_ready = deps.llm is not None
+        self.switches: List[str] = []
+        # filled in by the stages
+        self.ruleset: Optional[RuleSet] = None
+        self.file_ctxs: List[FileCtx] = []
+        self.plan: Optional[ReviewPlan] = None
+        self.applicable: Dict[str, List[str]] = {}
+        self.owner: List[Finding] = []
+        self.owner_hits: Dict[str, List[Finding]] = {}
+        self.tasks: List[Task] = []
+        self.retried: Optional[Dict[str, Any]] = None        # {count, on}: unfinished tasks retried once
+        self.overflow: List[str] = []
+        self.live: Dict[str, str] = {}                       # rule id -> status shown while the review runs
+        self.rule_ai: Dict[str, Dict[str, Any]] = {}         # rule id -> {status, reason, findings} from workers
+        self.rule_errors: Dict[str, Tuple[str, str]] = {}    # rule id -> (error code, technical detail)
+        self.findings: List[Finding] = []
+        self.dropped: List[Dict[str, Any]] = []
+        self.reanchored: List[Dict[str, Any]] = []
+        self.head_lines: Dict[str, Optional[List[str]]] = {}
+        self.base_lines: Dict[str, Optional[List[str]]] = {}
+        self.ai_summary = ""
+        self.raw_counts = {"check": 0, "ai": 0}
+        self.summary: Dict[str, Any] = {}
+        self.summary_future: Optional[Future] = None
+        self._summary_exec: Optional[ThreadPoolExecutor] = None
+        self.toolbox: Optional[ToolBox] = None
+
+    # ------------------------------------------------------------------ plumbing
+    def stop_code(self) -> Optional[str]:
+        code = self.should_stop() if self.should_stop else None
+        if code:
+            return code
+        return "review_deadline" if time.time() >= self.deadline else None
+
+    def _check_cancel(self) -> None:
+        if (self.should_stop() if self.should_stop else None) == "cancelled":
+            raise PipelineError("cancelled", "The review was cancelled.", 499)
+
+    def _on_pool_event(self, kind: str, text: str) -> None:
+        if kind == "switch":
+            self.switches.append(text)
+        self.tracer.say(text, kind)
+
+    def _bind(self, client: Optional[LLMClient], rotate: int = 0) -> Optional[LLMClient]:
+        if isinstance(client, ModelPool):
+            return client.bind(on_event=self._on_pool_event, should_stop=self.stop_code, deadline=self.deadline,
+                               rotate=rotate)
+        return client
+
+    def publish(self, key: str, value: Any) -> None:
+        with self._partial_lock:
+            self.partial[key] = value
+            snapshot = dict(self.partial)
+        if self.on_partial:
+            self.on_partial(snapshot)
+
+    # ------------------------------------------------------------------ stage 1: read
+    def read(self) -> Optional[int]:
+        gh, tracer = self.gh, self.tracer
+        try:
+            with tracer.step("read"):
+                snap = gh.fetch_pr_snapshot(self.repo, self.number)
+                self.pull, self.files, self.head_sha = snap.pull, snap.files, snap.head_sha
+                for note in snap.notes:
+                    tracer.note(note)
+                base_ref = self.pull["base_ref"]
+                self.merge_base = gh.merge_base(self.repo, base_ref, self.head_sha)
+                rules_text = _read_first(gh, self.repo, ("RULES.yaml",), base_ref)
+                readme = _read_first(gh, self.repo, README_NAMES, base_ref)
+                try:
+                    self.commits = gh.list_pull_commits(self.repo, self.number)
+                except GitHubError:
+                    self.commits = []
+                self.rules_errors: List[str] = []
+                if rules_text is None:
+                    self.rules_status = "missing"
                 else:
-                    pairs.append((f.path, rid, "gap", "the agent did not confirm checking it"))
+                    try:
+                        self.ruleset = parse_rules(rules_text)
+                        self.rules_status = "ok"
+                    except RulesError as exc:
+                        self.rules_status, self.rules_errors = "invalid", exc.errors
+                self.r_hash = (self.ruleset.hash if self.ruleset
+                               else f"{self.rules_status}:{rules_hash(rules_text or '')}")
+                rules_word = (f"{len(self.ruleset.rules)} rules" if self.ruleset else
+                              "no RULES.yaml" if self.rules_status == "missing" else "RULES.yaml is invalid")
+                tracer.say(f"Read PR #{self.number}: {len(self.files)} changed file(s), {rules_word}.")
+                if not self.force:
+                    cached = self.store.find_review(self.repo, self.number, self.head_sha, self.r_hash)
+                    result = (cached or {}).get("result") or {}
+                    if cached and result.get("config_sig") == self.sig and result.get("complete"):
+                        tracer.say("Nothing changed since the last review (same commit, rules and models): "
+                                   "showing it again.")
+                        for name in ("plan", "check", "verify", "verdict"):
+                            tracer.skip(name, "reused the stored review")
+                        return int(cached["id"])
+                try:
+                    tree, truncated = gh.get_tree(self.repo, base_ref)
+                    if truncated:
+                        tracer.note("The repository is very large; code search covers part of it.")
+                except GitHubError as exc:
+                    tree = []
+                    tracer.note(f"Could not list the repository files: {exc.message}")
+                self.tree_paths = [e["path"] for e in tree]
+                self.brief, self.brief_source = self._brief(readme, tree)
+                tracer.detail(f"{len(self.files)} file(s) changed; {rules_word}")
+        except GitHubError as exc:
+            raise PipelineError(exc.code, exc.message, exc.status)
+        self._start_summary()
+        return None
+
+    def _worker_then_lead(self, call: Callable[[LLMClient], Any], rotate: int = 0) -> Any:
+        """Run a one-off job on the worker models; when they all fail, the lead model's pool tries it once."""
+        try:
+            return call(self._bind(self.deps.worker_llm, rotate=rotate))
+        except LLMError as err:
+            fallback, _ = self._retry_llm()
+            if err.code in STOP_CODES or fallback is self.deps.worker_llm:
+                raise
+            self.tracer.say(f"The worker models could not answer ({_reason(err.code)}); "
+                            "asking the lead model instead.", "warn")
+            return call(self._bind(fallback, rotate=rotate))
+
+    def _brief(self, readme: Optional[str], tree: List[Dict[str, Any]]) -> Tuple[str, str]:
+        if self.deps.worker_llm is None:
+            return build_brief(None, self.repo, readme, tree)[:2]
+        try:
+            brief, source, results = self._worker_then_lead(lambda llm: build_brief(llm, self.repo, readme, tree))
+            self.tracer.llm(results)
+            self.tracer.say("Understood the project from its README and file list.")
+            return brief, source
+        except LLMError as err:
+            if err.code == "cancelled":
+                raise PipelineError("cancelled", "The review was cancelled.", 499)
+            self.tracer.note(f"Project brief taken from the README only ({_reason(err.code)}).")
+            return build_brief(None, self.repo, readme, tree)[:2]
+
+    def _start_summary(self) -> None:
+        facts = change_facts(self.files, self.commits)
+        if self.deps.worker_llm is None:
+            self.summary = {"facts": facts, "ai": None, "note": "AI summary unavailable: no AI model has an API key."}
+            self.publish("summary", self.summary)
+            return
+
+        def work() -> Dict[str, Any]:
+            try:
+                ai, results, note = self._worker_then_lead(
+                    lambda llm: summarize_pr(llm, self.pull, self.files, self.brief), rotate=1)
+                self.tracer.llm(results, step="read")
+                if ai:
+                    self.tracer.say("The change summary is ready.")
+            except LLMError as err:
+                ai, note = None, f"AI summary unavailable: {_reason(err.code)}."
+                if err.code not in STOP_CODES:
+                    self.tracer.say(note, "warn")
+            summary = {"facts": facts, "ai": ai, "note": note}
+            self.publish("summary", summary)
+            return summary
+
+        self._summary_exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pragent-summary")
+        self.summary_future = self._summary_exec.submit(work)
+
+    def _wait_summary(self) -> Dict[str, Any]:
+        if self.summary_future is None:
+            return self.summary
+        try:
+            self.summary = self.summary_future.result(timeout=max(15.0, self.deadline - time.time() + 30))
+        except Exception as exc:  # noqa: BLE001 - the summary must never sink the review
+            log.warning("summary failed: %s", exc)
+            self.summary = {"facts": change_facts(self.files, self.commits), "ai": None,
+                            "note": "AI summary unavailable: it took too long."}
+            self.publish("summary", self.summary)
+        return self.summary
+
+    # ------------------------------------------------------------------ stage 2: plan
+    def make_plan(self) -> None:
+        tracer, ruleset = self.tracer, self.ruleset
+        with tracer.step("plan"):
+            self.owner, _ = run_checks(ruleset, self.file_ctxs)
+            for f in self.owner:
+                self.owner_hits.setdefault(f.rule_id, []).append(f)
+            self.raw_counts["check"] = len(self.owner)
+            if self.owner:
+                tracer.say(f"The owner's automatic checks flagged {len(self.owner)} line(s) "
+                           f"({', '.join(sorted(self.owner_hits))}).")
+            self.applicable = applicable_rules(ruleset, self.file_ctxs)
+            known = set(self.tree_paths) | {f.path for f in self.file_ctxs}
+            if not self.applicable:
+                self.plan = ReviewPlan(checks={}, source="fallback")
+                tracer.say("No rule covers the changed files that can be reviewed.")
+            elif self.master is None:
+                self.plan = fallback_plan(self.applicable)
+                tracer.say("AI is not set up (no API key): only the owner's automatic checks run.", "warn")
             else:
-                pairs.append((f.path, rid, "gap", llm_stop or "not reviewed"))
-    rules_checked, rules_not = [], []
-    for rule in ruleset.rules:
-        mine = [p for p in pairs if p[1] == rule.id]
-        if any(p[2] == "checked" for p in mine):
-            rules_checked.append(rule.id)
-            continue
-        if not mine:
-            reason = "not applicable: no changed file matches its paths"
-        else:
-            ordered = sorted(mine, key=lambda p: {"gap": 0, "skip": 1, "na": 2}.get(p[2], 3))
-            reason = ordered[0][3]
-        rules_not.append({"rule_id": rule.id, "reason": reason})
-    files_checked, files_not = [], []
-    for f in files:
-        mine = [p for p in pairs if p[0] == f.path]
-        if any(p[2] == "checked" for p in mine):
-            files_checked.append(f.path)
-        elif not f.reviewable:
-            files_not.append({"path": f.path, "reason": f.skip_reason})
-        elif not f.rule_ids:
-            files_not.append({"path": f.path, "reason": "no rule's paths match this file"})
-        else:
-            reasons = sorted({p[3] for p in mine if p[2] == "gap"}) or sorted({p[3] for p in mine})
-            files_not.append({"path": f.path, "reason": "; ".join(reasons)})
-    relevant = [p for p in pairs if p[2] in ("checked", "gap")]
-    gaps = [p for p in pairs if p[2] == "gap"]
-    share = (len(gaps) / len(relevant)) if relevant else 0.0
-    reasons: List[str] = []
-    if llm_stop:
-        reasons.append(llm_stop)
-    for reason in sorted({p[3] for p in gaps}):
-        count = sum(1 for p in gaps if p[3] == reason)
-        reasons.append(f"{count} rule check(s) skipped: {reason}.")
-    incomplete = bool(relevant) and (share > settings.incomplete_share or bool(llm_stop and gaps))
-    line = (f"{len(rules_checked)} rules checked on {len(files_checked)} file(s); "
-            f"{len(rules_not)} rules and {len(files_not)} file(s) not checked")
-    return {
-        "rules_total": len(ruleset.rules), "files_total": len(files),
-        "rules_checked": rules_checked, "files_checked": files_checked,
-        "not_checked_rules": rules_not, "not_checked_files": files_not,
-        "gap_share": round(share, 3), "incomplete": incomplete,
-        "incomplete_reasons": list(dict.fromkeys(reasons)) if incomplete else [],
-        "line": line,
-    }
+                try:
+                    self.plan = plan_review(self.master, pull=self.pull, files=self.file_ctxs, ruleset=ruleset,
+                                            owner_hits=self.owner_hits, brief=self.brief, known_paths=known)
+                    tracer.llm(self.plan.results)
+                    if self.plan.thought:
+                        tracer.say(f"Plan: {self.plan.thought}", "think")
+                    for note in self.plan.notes:
+                        tracer.say(note)
+                except LLMError as err:
+                    if err.code == "cancelled":
+                        raise PipelineError("cancelled", "The review was cancelled.", 499)
+                    self.plan = fallback_plan(self.applicable)
+                    tracer.note(f"Planning failed ({_reason(err.code)}): checking every rule that covers "
+                                "the changed files.")
+            self.tasks, self.overflow = make_tasks(self.plan, ruleset, max_rules=self.settings.max_rules_per_task,
+                                                   max_files=self.settings.max_files_per_task,
+                                                   max_tasks=self.settings.max_tasks)
+            if self.overflow:
+                tracer.note(f"Too many checks for one review: {', '.join(self.overflow)} not checked "
+                            f"(limit {self.settings.max_tasks} tasks).")
+            n_na = len(self.plan.not_applicable)
+            if self.plan.checks:
+                tracer.say(f"Planned {len(self.plan.checks)} rule check(s) in {len(self.tasks)} task(s)"
+                           + (f"; {n_na} rule(s) not relevant to this change." if n_na else "."))
+            tracer.detail(f"{len(self.plan.checks)} rule(s) to check in {len(self.tasks)} task(s)"
+                          + (f"; {n_na} not relevant" if n_na else ""))
+            for rid in self.applicable:
+                self.live[rid] = ("not_applicable" if rid in self.plan.not_applicable else
+                                  "not_checked" if rid in self.overflow or (rid not in self.plan.checks) else
+                                  "queued" if self.ai_ready else
+                                  "passed" if ruleset.get(rid).deterministic and not self.owner_hits.get(rid) else
+                                  "failed" if self.owner_hits.get(rid) else "not_checked")
+            self.publish("rules", dict(self.live))
+
+    # ------------------------------------------------------------------ stage 3: check
+    def check(self) -> None:
+        tracer = self.tracer
+        with tracer.step("check"):
+            if not self.tasks or self.deps.worker_llm is None:
+                tracer.detail("Nothing for the AI to check" if not self.tasks else "AI is not set up")
+                return
+            self.toolbox = ToolBox(self.gh, self.repo, self.head_sha, self.merge_base, self.file_ctxs,
+                                   self.tree_paths, self.ruleset, self.owner_hits)
+            tracer.progress(0, len(self.tasks))
+            outcomes = self._run_tasks(self.tasks, rotate_base=0)
+            retry = [o.task for o in outcomes.values() if o.error_code and o.error_code not in STOP_CODES]
+            if retry and not self.stop_code():
+                client, where = self._retry_llm()
+                self.retried = {"count": len(retry), "on": where}
+                tracer.say(f"Retrying {len(retry)} unfinished task(s) on {where}.", "warn")
+                outcomes.update(self._run_tasks(retry, rotate_base=len(self.tasks), client=client))
+            self._check_cancel()
+            for task in self.tasks:
+                self._absorb(outcomes[task.id])
+            done = sum(1 for o in outcomes.values() if not o.error_code)
+            tracer.detail(f"{done} of {len(self.tasks)} task(s) finished")
+
+    def _retry_llm(self) -> Tuple[Optional[LLMClient], str]:
+        """Unfinished tasks go to the lead model's pool when it has models the workers don't (every worker may be
+        down or rate-limited); otherwise the worker pool tries again from another model."""
+        master, workers = self.deps.llm, self.deps.worker_llm
+        if master is not None and set(_labels(master)) - set(_labels(workers)):
+            return master, "the lead model"
+        return workers, "other models"
+
+    def _run_tasks(self, tasks: List[Task], rotate_base: int,
+                   client: Optional[LLMClient] = None) -> Dict[str, TaskOutcome]:
+        out: Dict[str, TaskOutcome] = {}
+        client = client or self.deps.worker_llm
+        workers = max(1, min(self.settings.max_parallel_workers, len(tasks)))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="pragent-worker") as pool:
+            futures = {pool.submit(self._one_task, task, rotate_base + i, client): task
+                       for i, task in enumerate(tasks)}
+            for future in as_completed(futures):
+                task = futures[future]
+                try:
+                    outcome = future.result()
+                except Exception as exc:  # noqa: BLE001 - one broken task must not sink the review
+                    log.exception("task %s crashed", task.id)
+                    outcome = TaskOutcome(task, error_code="internal_error", error=type(exc).__name__)
+                out[task.id] = outcome
+                if rotate_base == 0:
+                    self.tracer.progress(len(out), len(self.tasks))
+                for rid in task.rule_ids:
+                    result = outcome.results.get(rid)
+                    if result is not None and self.live.get(rid) != "failed":
+                        self.live[rid] = _LIVE[result.status]
+                    elif result is None and self.live.get(rid) == "queued":
+                        self.live[rid] = "not_checked"
+                self.publish("rules", dict(self.live))
+        return out
+
+    def _one_task(self, task: Task, rotate: int, client: Optional[LLMClient]) -> TaskOutcome:
+        code = self.stop_code()
+        if code:
+            return TaskOutcome(task, error_code=code, error="stopped")
+        llm = self._bind(client, rotate=rotate)
+        self.tracer.say(f"{task.id}: checking {', '.join(task.rule_ids)} in {_files_text(task.files)}.")
+        outcome = run_task(llm, task, toolbox=self.toolbox, ruleset=self.ruleset, brief=self.brief, pull=self.pull,
+                           focus=self.plan.focus, context_files=self.plan.context_files,
+                           max_tool_calls=self.settings.max_tool_calls, should_stop=self.stop_code,
+                           on_tool=lambda call: self.tracer.tool(call, step="check"),
+                           on_thought=lambda text: self.tracer.say(f"{task.id}: {text}", "think"))
+        self.tracer.llm(outcome.llm_results, step="check")
+        for note in outcome.notes:
+            self.tracer.say(note, "warn")
+        if outcome.error_code and outcome.error_code not in STOP_CODES:
+            self.tracer.say(f"{task.id} could not finish: {_reason(outcome.error_code)}.", "error")
+        elif not outcome.error_code:
+            states = ", ".join(f"{rid} {_WORDS[r.status]}" for rid, r in outcome.results.items())
+            by = f" (by {', '.join(outcome.models)})" if outcome.models else ""
+            self.tracer.say(f"{task.id} finished: {states or 'no answer'}{by}.")
+        return outcome
+
+    def _absorb(self, outcome: TaskOutcome) -> None:
+        """Fold one task's answers into the per-rule state. A rule split over several tasks fails if any part
+        fails; a part that could not run is remembered so the rule is not reported as passed."""
+        for rid in outcome.task.rule_ids:
+            result = outcome.results.get(rid)
+            if outcome.error_code or result is None:
+                code = outcome.error_code or "agent_no_answer"
+                detail = "" if outcome.error == "stopped" else outcome.error
+                self.rule_errors.setdefault(rid, (code, detail))
+                continue
+            mine = self.rule_ai.get(rid)
+            if mine is None:
+                self.rule_ai[rid] = {"status": result.status, "reason": result.reason,
+                                     "findings": list(result.findings)}
+                continue
+            mine["findings"].extend(result.findings)
+            if _STATUS_ORDER[result.status] < _STATUS_ORDER[mine["status"]]:
+                mine["status"], mine["reason"] = result.status, result.reason
+
+    # ------------------------------------------------------------------ stage 4: verify
+    def verify(self) -> None:
+        tracer = self.tracer
+        with tracer.step("verify"):
+            ai = [f for state in self.rule_ai.values() for f in state.get("findings", [])]
+            self.raw_counts["ai"] = len(ai)
+            owner = self._merge_owner_hits(ai)
+            gate = self._gate(owner + ai)
+            self.dropped, self.reanchored = list(gate.dropped), list(gate.reanchored)
+            kept = gate.verified + gate.suppressed
+            for item in gate.reanchored:
+                tracer.say(f"Corrected the line of a {item['rule_id']} finding in {item['path']} "
+                           f"({item['from']} -> {item['to']}).")
+            if gate.dropped:
+                tracer.say(f"Dropped {len(gate.dropped)} finding(s) that did not match the real diff.")
+            self.findings = kept
+            self._judge()
+            tracer.detail(f"{len(self.findings)} finding(s) kept, {len(self.dropped)} dropped")
+
+    def _merge_owner_hits(self, ai: List[Finding]) -> List[Finding]:
+        merged: List[Finding] = []
+        for hit in self.owner:
+            state = self.rule_ai.get(hit.rule_id)
+            twin = next((f for f in ai if _same_spot(hit, f)), None)
+            if twin is not None:
+                ai.remove(twin)
+                hit.source = "check+ai"
+                hit.problem = twin.problem or hit.problem
+                hit.suggestion = twin.suggestion or hit.suggestion
+            elif state and state["status"] in ("pass", "not_applicable"):
+                hit.status = "needs_review"
+                hit.review_note = ("The owner's automatic check flagged this line, but the AI checker thought it is "
+                                   "fine" + (f": {state['reason']}" if state.get("reason") else "."))
+            merged.append(hit)
+        return merged
+
+    def _gate(self, raw: List[Finding]):
+        by_path = {f.path: f for f in self.file_ctxs}
+        by_prev = {f.previous_path: f for f in self.file_ctxs if f.previous_path}
+        unreadable: List[str] = []
+        for path in sorted({f.path for f in raw}):
+            ctx = by_path.get(path) or by_prev.get(path)
+            if ctx is None or ctx.path in self.head_lines:
+                continue
+            try:
+                text = self.gh.get_file(self.repo, ctx.path, self.head_sha)
+                self.head_lines[ctx.path] = text.split("\n") if text is not None else None
+                if ctx.status != "added":
+                    base_text = self.gh.get_file(self.repo, ctx.base_path, self.merge_base)
+                    self.base_lines[ctx.path] = base_text.split("\n") if base_text is not None else None
+            except GitHubError as exc:
+                self.head_lines.setdefault(ctx.path, None)
+                unreadable.append(f"{ctx.path} ({exc.code})")
+        if unreadable:
+            self.tracer.note("Full file contents unavailable for " + ", ".join(unreadable)
+                             + "; findings were verified against the diff only.")
+        return verify(raw, GateInput(self.ruleset, self.file_ctxs, self.head_lines, self.base_lines,
+                                     set(self.store.dismissals(self.repo))))
+
+    def _judge(self) -> None:
+        tracer = self.tracer
+        ai_only = [f for f in self.findings if f.source == "ai"]
+        uncertain = {rid: s.get("reason", "") for rid, s in self.rule_ai.items()
+                     if "_seen" in s and s["status"] == "uncertain"}
+        if self.master is None or not (ai_only or uncertain):
+            return
+        if self.stop_code():
+            for f in ai_only:
+                if f.confidence == "low":
+                    f.status, f.review_note = "needs_review", "Not double-checked: the review ran out of time."
+            return
+        reasons = {rid: s.get("reason", "") for rid, s in self.rule_ai.items()}
+        items = [(f"F{i}", f, reasons.get(f.rule_id, "")) for i, f in enumerate(ai_only, start=1)]
+        passed = sum(1 for s in self.rule_ai.values() if s.get("status") == "pass")
+        tracer.say(f"The lead model is double-checking {len(ai_only)} finding(s)"
+                   + (f" and {len(uncertain)} unsure rule(s)." if uncertain else "."))
+        try:
+            judgement = judge_findings(self.master, findings=items, uncertain=uncertain, ruleset=self.ruleset,
+                                       head_lines=self.head_lines, brief=self.brief, pull=self.pull, passed=passed)
+        except LLMError as err:
+            if err.code == "cancelled":
+                raise PipelineError("cancelled", "The review was cancelled.", 499)
+            tracer.note(f"The findings could not be double-checked ({_reason(err.code)}); low-confidence "
+                        "ones are marked for your check.")
+            for f in ai_only:
+                if f.confidence == "low":
+                    f.status, f.review_note = "needs_review", "Not double-checked by the lead model."
+            return
+        tracer.llm(judgement.results)
+        self.ai_summary = judgement.summary
+        rejected = 0
+        for fid, f, _ in items:
+            decision, why = judgement.decisions.get(fid, ("", ""))
+            if decision == "reject":
+                rejected += 1
+                self.findings.remove(f)
+                self.dropped.append({"rule_id": f.rule_id, "path": f.path, "line": f.line, "quote": f.quote[:200],
+                                     "source": f.source, "reason": "judge_rejected",
+                                     "reason_text": DROP_REASONS["judge_rejected"], "detail": why})
+            elif decision == "unsure":
+                f.status, f.review_note = "needs_review", why or "The lead model was not sure about this one."
+            elif decision == "confirm":
+                f.review_note = why
+            elif f.confidence == "low":
+                f.status, f.review_note = "needs_review", "The lead model did not give an opinion on this one."
+        if rejected:
+            tracer.say(f"The lead model rejected {rejected} finding(s) as false alarms.")
+        self._recheck(judgement.rechecks)
+
+    def _recheck(self, rechecks: List[Dict[str, str]]) -> None:
+        for i, item in enumerate(rechecks, start=1):
+            rid = item["rule_id"]
+            if self.stop_code() or rid not in (self.plan.checks if self.plan else {}):
+                continue
+            task = Task(f"R{i}", [rid], self.plan.checks[rid])
+            self.tracer.say(f"{task.id}: the lead model rechecks {rid}" + (f" ({item['why']})" if item["why"] else ""))
+            outcome = run_task(self.master, task, toolbox=self.toolbox, ruleset=self.ruleset, brief=self.brief,
+                               pull=self.pull, focus=self.plan.focus, context_files=self.plan.context_files,
+                               max_tool_calls=self.settings.max_tool_calls, extra_note=item["why"],
+                               should_stop=self.stop_code, on_tool=lambda c: self.tracer.tool(c, step="verify"))
+            self.tracer.llm(outcome.llm_results)
+            result = outcome.results.get(rid)
+            if outcome.error_code or result is None:
+                why = _reason(outcome.error_code) if outcome.error_code else "no answer"
+                self.tracer.say(f"{task.id} could not finish: {why}.", "warn")
+                continue
+            self.rule_ai[rid] = {"status": result.status, "reason": result.reason, "findings": result.findings}
+            gate = self._gate(result.findings)
+            known = {f.fingerprint for f in self.findings}
+            new = [f for f in gate.verified + gate.suppressed if f.fingerprint not in known]
+            self.findings.extend(new)
+            self.dropped.extend(gate.dropped)
+            self.tracer.say(f"{task.id} finished: {rid} {_WORDS[result.status]}.")
+
+    # ------------------------------------------------------------------ stage 5: verdict
+    def rule_results(self) -> List[Dict[str, Any]]:
+        """The per-rule checklist: failed / passed / not_applicable / uncertain / not_checked, with a reason."""
+        out = []
+        kept_rules = {f.rule_id for f in self.findings}
+        for rule in self.ruleset.rules:
+            rid = rule.id
+            entry: Dict[str, Any] = {"rule_id": rid, "severity": rule.severity, "rule": rule.rule, "files": [],
+                                     "status": "", "reason": "", "checked_by": ""}
+            out.append(entry)
+            if rid not in self.applicable:
+                matching = [f for f in self.file_ctxs if rid in f.rule_ids]
+                gaps = [f for f in matching if any(g in f.skip_reason for g in GAP_REASONS)]
+                entry["files"] = [f.path for f in matching]
+                if not matching:
+                    entry.update(status="not_applicable", reason="No changed file is covered by this rule.")
+                elif gaps:
+                    entry.update(status="not_checked", error_code="file_unreadable",
+                                 reason="Could not read " + ", ".join(f"{f.path} ({f.skip_reason})" for f in gaps))
+                else:
+                    entry.update(status="not_applicable", reason="The matching files have nothing to check ("
+                                 + "; ".join(sorted({f.skip_reason for f in matching})) + ").")
+                continue
+            entry["files"] = list(self.applicable[rid])
+            state = self.rule_ai.get(rid)
+            error = self.rule_errors.get(rid)
+            entry["checked_by"] = "+".join(([ "check"] if rule.deterministic else []) + (["ai"] if state else []))
+            if self.plan and rid in self.plan.not_applicable:
+                entry.update(status="not_applicable", reason=self.plan.not_applicable[rid], checked_by="plan")
+            elif rid in kept_rules:
+                entry.update(status="failed", reason=(state or {}).get("reason") or
+                             "The owner's automatic check flagged the lines below.")
+            elif state and error and not rule.deterministic:
+                entry.update(status="not_checked", error_code=error[0],
+                             reason=f"Only part of the files were checked ({_reason(error[0])}).")
+            elif state and state["status"] == "fail":
+                entry.update(status="passed", reason="The possible problems found were not confirmed on a "
+                                                     "second look.")
+            elif state:
+                entry.update(status={"pass": "passed"}.get(state["status"], state["status"]),
+                             reason=state["reason"])
+            elif rule.deterministic:
+                entry.update(status="passed", reason="The owner's automatic check found nothing"
+                             + ("; the AI check could not run." if error else "."))
+            elif error:
+                entry.update(status="not_checked", error_code=error[0], reason=f"{_title(error[0])}.")
+            elif rid in self.overflow:
+                entry.update(status="not_checked", error_code="too_many_checks", reason=f"{_title('too_many_checks')}.")
+            elif not self.ai_ready:
+                entry.update(status="not_checked", error_code="no_llm",
+                             reason="AI is not set up and this rule has no automatic check.")
+            else:
+                entry.update(status="not_checked", error_code="agent_no_answer", reason=f"{_title('agent_no_answer')}.")
+        return out
+
+    def review_errors(self, results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Why some rules were not checked, grouped by cause (one card per cause in the UI)."""
+        groups: Dict[str, Dict[str, Any]] = {}
+        for entry in results:
+            if entry["status"] != "not_checked":
+                continue
+            code = entry.get("error_code") or "internal_error"
+            detail = self.rule_errors.get(entry["rule_id"], ("", ""))[1]
+            if code == "file_unreadable":
+                detail = entry["reason"]
+            group = groups.setdefault(code, describe(code, detail))
+            group.setdefault("rules", []).append(entry["rule_id"])
+        return list(groups.values())
+
+    def finish(self) -> int:
+        tracer = self.tracer
+        with tracer.step("verdict"):
+            summary = self._wait_summary()
+            ruleset = self.ruleset
+            results = self.rule_results() if ruleset else []
+            errors = self.review_errors(results)
+            complete = not errors
+            result: Dict[str, Any] = {
+                "repo": self.repo,
+                "pr": {k: self.pull.get(k) for k in ("number", "title", "author", "html_url", "head_ref", "base_ref",
+                                                     "head_sha", "draft", "created_at", "updated_at", "labels")},
+                "merge_base": self.merge_base,
+                "has_rules": ruleset is not None,
+                "rules_status": self.rules_status,
+                "rules_errors": self.rules_errors,
+                "rules_warnings": ruleset.warnings if ruleset else [],
+                "rules_hash": self.r_hash,
+                "rules": [r.to_dict() for r in ruleset.rules] if ruleset else [],
+                "pr_edits_rules": any("RULES.yaml" in (f["path"], f.get("previous_path")) for f in self.files),
+                "summary": summary,
+                "brief_source": self.brief_source,
+                "all_findings": [f.to_dict() for f in self.findings],
+                "dropped": self.dropped,
+                "reanchored": self.reanchored,
+                "counts": {"raw": sum(self.raw_counts.values()), "check_raw": self.raw_counts["check"],
+                           "ai_raw": self.raw_counts["ai"], "dropped": len(self.dropped)},
+                "rule_results": results,
+                "review_errors": errors,
+                "ai_summary": self.ai_summary,
+                "plan": {"source": self.plan.source if self.plan else "none",
+                         "thought": self.plan.thought if self.plan else "",
+                         "notes": self.plan.notes if self.plan else [],
+                         "tasks": [{"id": t.id, "rules": t.rule_ids, "files": t.files} for t in self.tasks],
+                         "retried": self.retried},
+                "switches": self.switches[:50],
+                "ai_ready": self.ai_ready,
+                "config_sig": self.sig,
+                "complete": complete,
+            }
+            final = finalize(result, self.store.dismissals(self.repo))
+            tracer.detail(final["verdict"]["label"])
+            tracer.say(f"Verdict: {final['verdict']['label']}.")
+            result["trace"] = tracer.snapshot()
+            review_id = self.store.save_review(self.repo, self.number, self.head_sha, self.r_hash, "done", result)
+        result["trace"] = tracer.snapshot()
+        self.store.update_review_result(review_id, result)
+        return review_id
+
+    # ------------------------------------------------------------------ driver
+    def run(self) -> int:
+        reused = self.read()
+        if reused is not None:
+            return reused
+        try:
+            self._check_cancel()
+            if self.ruleset is None:
+                reason = ("no RULES.yaml on the base branch" if self.rules_status == "missing"
+                          else "RULES.yaml is invalid")
+                for name in ("plan", "check", "verify"):
+                    self.tracer.skip(name, reason)
+            else:
+                self.file_ctxs = build_file_contexts(self.files, self.ruleset, self.settings)
+                self.make_plan()
+                self._check_cancel()
+                self.check()
+                self._check_cancel()
+                if self.stop_code() == "review_deadline":
+                    self.tracer.note("The review hit its time limit; unfinished rules are marked as not checked.")
+                self.verify()
+                self._check_cancel()
+            return self.finish()
+        finally:
+            if self._summary_exec is not None:
+                self._summary_exec.shutdown(wait=False)
 
 
 def run_review(deps: Deps, repo: str, number: int, tracer: Tracer, *, force: bool = False,
-               on_partial: Optional[Callable[[Dict[str, Any]], None]] = None) -> int:
-    gh, llm, store, settings = deps.gh, deps.llm, deps.store, deps.settings
-    model_label = llm.model if llm else "none"
-    llm_stop = ""
-    partial: Dict[str, Any] = {}
-
-    def publish(key: str, value: Any) -> None:
-        partial[key] = value
-        if on_partial:
-            on_partial(dict(partial))
-
-    def stop_llm(exc: RateLimitError) -> None:
-        nonlocal llm_stop
-        llm_stop = f"LLM rate limit reached: {exc.message}"
-        tracer.note(llm_stop)
-
-    # 1. Load context ------------------------------------------------------------------------------------
-    try:
-        with tracer.step("load_context"):
-            snap = gh.fetch_pr_snapshot(repo, number)
-            pull, files, head_sha = snap.pull, snap.files, snap.head_sha
-            for note in snap.notes:
-                tracer.note(note)
-            base_ref = pull["base_ref"]
-            merge_base = gh.merge_base(repo, base_ref, head_sha)
-            rules_text = _read_first(gh, repo, ("RULES.yaml",), base_ref)
-            readme = _read_first(gh, repo, README_NAMES, base_ref)
-            try:
-                commits = gh.list_pull_commits(repo, number)
-            except GitHubError:
-                commits = []
-            ruleset: Optional[RuleSet] = None
-            rules_errors: List[str] = []
-            if rules_text is None:
-                rules_status = "missing"
-            else:
-                try:
-                    ruleset = parse_rules(rules_text)
-                    rules_status = "ok"
-                except RulesError as exc:
-                    rules_status, rules_errors = "invalid", exc.errors
-            r_hash = ruleset.hash if ruleset else f"{rules_status}:{rules_hash(rules_text or '')}"
-            pr_edits_rules = any("RULES.yaml" in (f["path"], f.get("previous_path")) for f in files)
-            tracer.detail(f"{len(files)} changed file(s); rules: {rules_status}"
-                          + (f" ({len(ruleset.rules)})" if ruleset else "") + f"; merge base {merge_base[:7]}")
-            if not force:
-                cached = store.find_review(repo, number, head_sha, r_hash)
-                if (cached and (cached["result"].get("trace") or {}).get("model") == model_label
-                        and not cached["result"].get("llm_stopped")):
-                    tracer.note(f"Reused stored review #{cached['id']} (same head commit, rules and model).")
-                    for name in ("project_brief", "pr_summary", "prefilter", "plan", "review_files", "verify",
-                                 "verdict", "persist"):
-                        tracer.skip(name, "reused stored review")
-                    return int(cached["id"])
-    except GitHubError as exc:
-        raise PipelineError(exc.code, exc.message, exc.status)
-
-    # 2. Project brief -----------------------------------------------------------------------------------
-    with tracer.step("project_brief"):
-        try:
-            tree, truncated = gh.get_tree(repo, base_ref)
-            if truncated:
-                tracer.note("Repository tree is truncated by GitHub; search covers part of the repository.")
-        except GitHubError as exc:
-            tree = []
-            tracer.note(f"Could not read the repository tree: {exc.message}")
-        try:
-            brief, brief_source, results = build_brief(llm, repo, readme, tree)
-            tracer.llm(results)
-        except RateLimitError as exc:
-            stop_llm(exc)
-            brief, brief_source, _ = build_brief(None, repo, readme, tree)
-        except LLMError as exc:
-            tracer.note(f"Brief fell back to a README excerpt: {exc.message}")
-            brief, brief_source, _ = build_brief(None, repo, readme, tree)
-        tracer.detail("AI brief" if brief_source == "llm" else "README excerpt (no LLM)")
-
-    # 3. PR summary --------------------------------------------------------------------------------------
-    with tracer.step("pr_summary"):
-        facts = change_facts(files, commits)
-        ai_summary, note = None, ""
-        try:
-            ai_summary, results, note = summarize_pr(None if llm_stop else llm, pull, files, brief)
-            tracer.llm(results)
-        except RateLimitError as exc:
-            stop_llm(exc)
-            note = "AI summary skipped: " + llm_stop
-        except LLMError as exc:
-            note = f"AI summary unavailable: {exc.message}"
-        if llm_stop and not note:
-            note = "AI summary skipped: " + llm_stop
-        summary = {"facts": facts, "ai": ai_summary, "note": note}
-        tracer.detail(note or "AI summary ready")
-        publish("summary", summary)
-
-    file_ctxs = build_file_contexts(files, ruleset, settings)
-    known_paths = {e["path"] for e in tree} | {f.path for f in file_ctxs}
-    det_findings: List[Finding] = []
-    decided: Set[str] = set()
-    plan: Optional[Plan] = None
-    reviews: Dict[str, FileReview] = {}
-    failures: Dict[str, str] = {}
-    llm_findings: List[Finding] = []
-    gate = None
-    if ruleset is None:
-        reason = "no RULES.yaml on the base branch" if rules_status == "missing" else "RULES.yaml is invalid"
-        for name in ("prefilter", "plan", "review_files", "verify"):
-            tracer.skip(name, reason)
-    else:
-        # 4. Deterministic prefilter ---------------------------------------------------------------------
-        with tracer.step("prefilter"):
-            det_findings, decided = run_checks(ruleset, file_ctxs)
-            skipped = [f for f in file_ctxs if not f.reviewable]
-            tracer.detail(f"{len(det_findings)} deterministic finding(s); {len(skipped)} file(s) skipped")
-        # 5. Plan ----------------------------------------------------------------------------------------
-        with tracer.step("plan"):
-            try:
-                plan = make_plan(None if llm_stop else llm, pull, file_ctxs, ruleset, decided, brief, known_paths)
-                tracer.llm(plan.results)
-                for n in plan.notes:
-                    tracer.note(n)
-                tracer.detail(f"{sum(len(v) for v in plan.files.values())} rule check(s) on "
-                              f"{len(plan.files)} file(s) need judgment")
-            except RateLimitError as exc:
-                stop_llm(exc)
-                plan = None
-            except LLMError as exc:
-                tracer.note(f"Planner failed ({exc.message}); checking every applicable rule.")
-                plan = make_plan(None, pull, file_ctxs, ruleset, decided, brief, known_paths)
-                plan.notes = []
-        # 6. Review files --------------------------------------------------------------------------------
-        with tracer.step("review_files"):
-            if llm is None or plan is None or not plan.files or llm_stop:
-                tracer.detail("No LLM review needed" if (plan and not plan.files) else
-                              (llm_stop or "LLM not configured"))
-            else:
-                tools = RepoTools(gh, repo, head_sha, merge_base, file_ctxs, tree)
-                context_note = ""
-                if plan.context_files:
-                    context_note = ("Files the planner suggested for context (use read_file if needed): "
-                                    + ", ".join(plan.context_files))
-                by_path = {f.path: f for f in file_ctxs}
-                planned = list(plan.files.items())
-                for i, (path, rule_ids) in enumerate(planned, start=1):
-                    if i > settings.max_files_reviewed:
-                        failures[path] = f"file limit reached (max {settings.max_files_reviewed} files per review)"
-                        continue
-                    if llm_stop:
-                        failures[path] = llm_stop
-                        continue
-                    tracer.detail(f"Reviewing {path} ({i}/{len(planned)})")
-                    rules = [r for r in ruleset.rules if r.id in rule_ids]
-                    try:
-                        fr = review_file(
-                            llm, brief=brief, pull=pull, file=by_path[path], rules=rules,
-                            det_findings=[d for d in det_findings if d.path == path], tools=tools,
-                            max_tool_calls=settings.max_tool_calls, context_note=context_note, on_tool=tracer.tool)
-                        tracer.llm(fr.results)
-                        if fr.error:
-                            failures[path] = fr.error
-                        reviews[path] = fr
-                        llm_findings.extend(fr.findings)
-                    except RateLimitError as exc:
-                        stop_llm(exc)
-                        failures[path] = llm_stop
-                    except LLMError as exc:
-                        failures[path] = f"LLM error: {exc.message}"
-                        tracer.note(f"{path}: {exc.message}")
-                tracer.detail(f"{len(reviews)} file(s) reviewed, {len(llm_findings)} raw LLM finding(s)")
-        # 7. Verify --------------------------------------------------------------------------------------
-        with tracer.step("verify"):
-            raw = det_findings + llm_findings
-            head_lines: Dict[str, Optional[List[str]]] = {}
-            base_lines: Dict[str, Optional[List[str]]] = {}
-            by_path = {f.path: f for f in file_ctxs}
-            by_prev = {f.previous_path: f for f in file_ctxs if f.previous_path}
-            unreadable: List[str] = []
-            for path in sorted({f.path for f in raw}):
-                ctx = by_path.get(path) or by_prev.get(path)
-                if ctx is None or ctx.path in head_lines:
-                    continue
-                try:
-                    text = gh.get_file(repo, ctx.path, head_sha)
-                    head_lines[ctx.path] = text.split("\n") if text is not None else None
-                    if ctx.status != "added":
-                        base_text = gh.get_file(repo, ctx.base_path, merge_base)
-                        base_lines[ctx.path] = base_text.split("\n") if base_text is not None else None
-                except GitHubError as exc:
-                    head_lines.setdefault(ctx.path, None)
-                    unreadable.append(f"{ctx.path} ({exc.code})")
-            if unreadable:
-                tracer.note("Full file contents unavailable for " + ", ".join(unreadable)
-                            + "; findings were verified against the diff only.")
-            gate = verify(raw, GateInput(ruleset, file_ctxs, head_lines, base_lines, store.dismissals(repo)))
-            for item in gate.reanchored:
-                tracer.note(f"Re-anchored {item['rule_id']} in {item['path']} from line {item['from']} to "
-                            f"{item['to']} using the quoted code.")
-            tracer.detail(f"{len(raw)} raw, {len(gate.verified) + len(gate.suppressed)} verified, "
-                          f"{len(gate.dropped)} dropped")
-
-    # 8. Verdict and comment -----------------------------------------------------------------------------
-    with tracer.step("verdict"):
-        if ruleset is not None:
-            coverage = compute_coverage(ruleset, file_ctxs, decided, plan, reviews, failures, llm is not None,
-                                        llm_stop, settings)
-        else:
-            coverage = {"rules_total": 0, "files_total": len(file_ctxs), "rules_checked": [], "files_checked": [],
-                        "not_checked_rules": [], "not_checked_files": [], "incomplete": False,
-                        "incomplete_reasons": [], "gap_share": 0.0,
-                        "line": "no rules checked: " + ("no RULES.yaml" if rules_status == "missing"
-                                                         else "RULES.yaml is invalid")}
-        all_findings = (gate.verified + gate.suppressed) if gate else []
-        raw_count = len(det_findings) + len(llm_findings)
-        result: Dict[str, Any] = {
-            "repo": repo,
-            "pr": {k: pull.get(k) for k in ("number", "title", "author", "html_url", "head_ref", "base_ref",
-                                            "head_sha", "draft", "created_at", "updated_at", "labels")},
-            "merge_base": merge_base,
-            "has_rules": ruleset is not None,
-            "rules_status": rules_status,
-            "rules_errors": rules_errors,
-            "rules_warnings": ruleset.warnings if ruleset else [],
-            "rules_hash": r_hash,
-            "rules": [r.to_dict() for r in ruleset.rules] if ruleset else [],
-            "pr_edits_rules": pr_edits_rules,
-            "summary": summary,
-            "brief_source": brief_source,
-            "all_findings": [f.to_dict() for f in all_findings],
-            "dropped": gate.dropped if gate else [],
-            "reanchored": gate.reanchored if gate else [],
-            "counts": {"raw": raw_count, "deterministic_raw": len(det_findings), "llm_raw": len(llm_findings),
-                       "dropped": len(gate.dropped) if gate else 0},
-            "coverage": coverage,
-            "llm_stopped": llm_stop,
-        }
-        final = finalize(result, store.dismissals(repo))
-        tracer.detail(final["verdict"]["label"])
-
-    # 9. Persist -----------------------------------------------------------------------------------------
-    with tracer.step("persist"):
-        result["trace"] = tracer.snapshot()
-        review_id = store.save_review(repo, number, head_sha, r_hash, "done", result)
-    result["trace"] = tracer.snapshot()
-    store.update_review_result(review_id, result)
-    return review_id
+               on_partial: Optional[Callable[[Dict[str, Any]], None]] = None,
+               should_stop: Optional[Callable[[], Optional[str]]] = None) -> int:
+    """Run one review and return the stored review id. Raises PipelineError (GitHub trouble, cancelled)."""
+    return _Review(deps, repo, number, tracer, force, on_partial, should_stop).run()

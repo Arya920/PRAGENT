@@ -93,7 +93,7 @@ def score(case: Case, result: Dict[str, Any]) -> CaseResult:
         raw=int(counts.get("raw") or 0), dropped=int(counts.get("dropped") or 0),
         tokens_in=int(trace.get("tokens_in") or 0), tokens_out=int(trace.get("tokens_out") or 0),
         seconds=float(trace.get("seconds") or 0.0),
-        verdict=final["verdict"]["label"], incomplete=bool((result.get("coverage") or {}).get("incomplete")),
+        verdict=final["verdict"]["label"], incomplete=bool(final["verdict"].get("not_checked")),
     )
 
 
@@ -104,7 +104,7 @@ def run_eval(cases: List[Case], deps_factory: Callable[[Case], Deps]) -> List[Ca
             out.append(CaseResult(case=case, status="skipped", error=case.skip))
             continue
         deps = deps_factory(case)
-        model = deps.llm.model if deps.llm else "none"
+        model = deps.llm.label if deps.llm else "none"
         tracer = Tracer(f"eval-{uuid.uuid4().hex[:8]}", deps.store, model=model,
                         provider=getattr(deps.llm, "provider", "none") if deps.llm else "none")
         try:

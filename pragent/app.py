@@ -7,6 +7,7 @@ import mimetypes
 import re
 import secrets
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from flask import Flask, g, jsonify, request, send_from_directory, session
@@ -16,8 +17,10 @@ from . import __version__
 from .brief import build_brief, fallback_brief
 from .config import ROOT, Settings, enable_system_certificates, load_settings
 from .github_client import GitHubClient, GitHubError, validate_full_name
+from .errors import describe
 from .jobs import JobManager
-from .llm import LLMClient, LLMError, build_llm
+from .llm import (Health, LLMClient, LLMError, OpenAICompatibleClient, Pools, build_pools, list_remote_models,
+                  ping)
 from .pipeline import README_NAMES, Deps, _read_first
 from .rules import RuleSet, RulesError, parse_rules
 from .store import Store
@@ -64,18 +67,49 @@ def _repo_name(owner: str, repo: str) -> str:
     return validate_full_name(f"{owner}/{repo}")
 
 
+def _model_entries(settings: Settings, pools: Optional[Pools], injected: Optional[LLMClient]) -> List[Dict[str, Any]]:
+    """Every configured model with its roles, whether its key is present and its live client (if any)."""
+    entries: Dict[str, Dict[str, Any]] = {}
+
+    def add(label: str, provider: str, model: str, role: str, key_env: str, has_key: bool,
+            client: Optional[LLMClient]) -> None:
+        entry = entries.setdefault(label, {"label": label, "provider": provider, "model": model, "roles": [],
+                                           "key_env": key_env, "has_key": has_key, "client": client})
+        if role not in entry["roles"]:
+            entry["roles"].append(role)
+
+    for role, specs in (("master", settings.master_models), ("worker", settings.worker_models)):
+        for spec in specs:
+            add(spec.label, spec.provider, spec.model, role, spec.key_env, bool(spec.ready),
+                pools.clients.get(spec.label) if pools else None)
+    if pools is not None:
+        for role, pool in (("master", pools.master), ("worker", pools.workers)):
+            for client in (pool.clients if pool else []):
+                add(client.label, client.provider, client.model, role, "", True, client)
+    elif injected is not None:
+        for role in ("master", "worker"):
+            add(injected.label, injected.provider, injected.model, role, "", True, injected)
+    return list(entries.values())
+
+
 def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClient] = None, llm: Any = _AUTO,
                store: Optional[Store] = None, start_jobs: bool = True,
                github_factory: Optional[Callable[[Optional[str]], GitHubClient]] = None,
                vault: Optional[Vault] = None) -> Flask:
-    """`github_factory(token)` builds the GitHub client for a signed-in profile; `github` (tests) is shared by all."""
+    """`github_factory(token)` builds the GitHub client for a signed-in profile; `github` (tests) is shared by all.
+    `llm`: leave out to build the master/worker model pools from settings; pass a `Pools` or a single client (tests)."""
     settings = settings or load_settings()
     store = store or Store(settings.db_path)
     if github_factory is None:
         github_factory = (lambda token: github) if github is not None else (lambda token: GitHubClient(token=token))
     vault = vault or Vault(settings.db_path.parent)
-    llm_client: Optional[LLMClient] = build_llm(settings, cache=store) if llm is _AUTO else llm
-    deps = Deps(gh=github_factory(None), llm=llm_client, store=store, settings=settings)
+    pools: Optional[Pools] = build_pools(settings, cache=store) if llm is _AUTO else llm if isinstance(llm, Pools) \
+        else None
+    llm_client: Optional[LLMClient] = pools.master if pools else llm
+    worker_client: Optional[LLMClient] = (pools.workers if pools else None) or llm_client
+    model_health = pools.health if pools else Health()
+    model_entries = _model_entries(settings, pools, None if pools else llm_client)
+    deps = Deps(gh=github_factory(None), llm=llm_client, store=store, settings=settings, workers=worker_client)
     jobs = JobManager(lambda: deps, start=start_jobs)
     briefs: Dict[Tuple[str, str], Dict[str, Any]] = {}
     brief_lock = threading.Lock()
@@ -178,7 +212,7 @@ def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClien
                 "message": f"{len(ruleset.rules)} rules loaded from RULES.yaml on '{ref}'."}
 
     def rules_payload(ruleset: Optional[RuleSet]) -> List[Dict[str, Any]]:
-        return [dict(r.to_dict(), mode="deterministic" if r.deterministic else "LLM-judged")
+        return [dict(r.to_dict(), mode="AI + automatic check" if r.deterministic else "AI")
                 for r in (ruleset.rules if ruleset else [])]
 
     def review_payload(row: Dict[str, Any], check_stale: bool = True) -> Dict[str, Any]:
@@ -224,7 +258,69 @@ def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClien
         status["github_token_present"] = g.profile is not None
         status["github_rate"] = dict(cached[1].rate) if cached else {}
         status["llm_active"] = llm_client is not None
+        status["llm"]["ready"] = llm_client is not None
+        live = [e for e in model_entries if e["client"] is not None]
+        status["llm"]["ready_count"] = len(live)
+        status["llm"]["usable_count"] = sum(1 for m in model_states() if m["state"] in ("ready", "cooling"))
+        if live and not settings.llm_ready:  # models passed in directly (tests, demo)
+            status["llm"].update(provider=live[0]["provider"], model=live[0]["model"])
+            status["messages"] = list(settings.config_errors)
         return jsonify(status)
+
+    # ------------------------------------------------------------------ AI models
+    def model_states() -> List[Dict[str, Any]]:
+        out = []
+        for entry in model_entries:
+            item = {k: v for k, v in entry.items() if k != "client"}
+            if not entry["has_key"]:
+                item.update(state="no_key", reason=f"Add {entry['key_env']} to .env and restart PRAgent.", until="",
+                            calls=0, ok=0, failures=0, avg_seconds=None)
+            elif entry["client"] is None:
+                item.update(state="unused", reason="", until="", calls=0, ok=0, failures=0, avg_seconds=None)
+            else:
+                item.update(model_health.describe(entry["client"]))
+            out.append(item)
+        return out
+
+    @app.get("/api/v1/models")
+    def list_models():
+        return jsonify({"models": model_states(), "ready": llm_client is not None,
+                        "max_parallel_workers": settings.max_parallel_workers,
+                        "missing_keys": settings.missing_keys(), "messages": settings.messages()})
+
+    @app.post("/api/v1/models/check")
+    def check_models():
+        """Send every usable model one tiny request; for models the provider does not know, suggest real ids."""
+        targets = [e for e in model_entries if e["client"] is not None]
+        model_health.reset()
+        results: Dict[str, Dict[str, Any]] = {}
+        if targets:
+            with ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
+                for entry, outcome in zip(targets, pool.map(lambda e: ping(e["client"], timeout=45.0), targets)):
+                    results[entry["label"]] = outcome
+                    if outcome["ok"]:
+                        model_health.success(entry["client"], outcome["seconds"])
+                    else:
+                        model_health.failure(entry["client"], LLMError(outcome["code"], outcome["message"]))
+        suggestions: Dict[str, List[str]] = {}
+        for entry in targets:
+            outcome = results[entry["label"]]
+            client = entry["client"]
+            if outcome["ok"] or outcome["code"] != "llm_model_unavailable" \
+                    or not isinstance(client, OpenAICompatibleClient) or client.provider in suggestions:
+                continue
+            try:
+                suggestions[client.provider] = list_remote_models(client)[:400]
+            except LLMError:
+                suggestions[client.provider] = []
+        states = model_states()
+        for item in states:
+            outcome = results.get(item["label"])
+            if outcome:
+                item["test"] = dict(outcome, **({"error": describe(outcome["code"], outcome["message"])}
+                                                if not outcome["ok"] else {}))
+        return jsonify({"models": states, "suggestions": suggestions,
+                        "working": sum(1 for r in results.values() if r["ok"]), "tested": len(results)})
 
     # ------------------------------------------------------------------ session (sign in as a profile)
     @app.get("/api/v1/session")
@@ -364,7 +460,7 @@ def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClien
             brief = cached
         else:
             brief = {"text": fallback_brief(readme or "", []), "source": "readme_excerpt",
-                     "pending": llm_client is not None}
+                     "pending": worker_client is not None}
         return jsonify({
             "full_name": name, "description": info["description"], "html_url": info["html_url"],
             "private": info["private"], "language": info["language"], "default_branch": branch,
@@ -390,10 +486,10 @@ def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClien
             tree = []
         note = ""
         try:
-            text, source, _ = build_brief(llm_client, name, readme, tree)
+            text, source, _ = build_brief(worker_client, name, readme, tree)
         except LLMError as exc:
             text, source, _ = build_brief(None, name, readme, tree)
-            note = f"AI brief unavailable: {exc.message}"
+            note = f"AI brief unavailable: {describe(exc.code)['title'].lower()}."
         payload = {"text": text, "source": source, "pending": False, "note": note}
         if source == "llm":
             with brief_lock:
@@ -457,13 +553,20 @@ def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClien
         name = _repo_name(owner, repo)
         force = bool(_body().get("force", False))
         job = jobs.submit(name, number, force=force,
-                          deps=Deps(gh=gh(), llm=llm_client, store=store, settings=settings))
+                          deps=Deps(gh=gh(), llm=llm_client, store=store, settings=settings, workers=worker_client))
         return jsonify({"job_id": job.id, "status": job.status}), 202
 
     # ------------------------------------------------------------------ jobs and reviews
     @app.get("/api/v1/jobs/<job_id>")
     def job_status(job_id: str):
         snap = jobs.get(job_id)
+        if snap is None:
+            raise ApiError(404, "job_not_found", "That job does not exist (jobs are kept in memory until restart).")
+        return jsonify(snap)
+
+    @app.post("/api/v1/jobs/<job_id>/cancel")
+    def cancel_job(job_id: str):
+        snap = jobs.cancel(job_id)
         if snap is None:
             raise ApiError(404, "job_not_found", "That job does not exist (jobs are kept in memory until restart).")
         return jsonify(snap)
@@ -532,9 +635,13 @@ def main() -> None:
     settings = load_settings()
     for note in settings.messages():
         log.warning(note)
-    llm_state = (f"{settings.llm_provider} / {settings.llm_model}" if settings.llm_ready
-                 else "not configured (AI summaries and LLM-judged rules will be skipped)")
-    log.info("LLM: %s", llm_state)
+    if settings.llm_ready:
+        log.info("AI master models: %s", ", ".join(m.label for m in settings.ready_master) or "(workers stand in)")
+        log.info("AI worker models: %s (up to %d in parallel)",
+                 ", ".join(m.label for m in settings.ready_workers) or "(master stands in)",
+                 settings.max_parallel_workers)
+    else:
+        log.info("AI: not configured (AI summaries and AI rule checks will be skipped)")
     app = create_app(settings)
     log.info("PRAgent running at http://%s:%d (sign in there with your name and a GitHub token)",
              settings.host, settings.port)

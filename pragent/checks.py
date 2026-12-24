@@ -29,7 +29,7 @@ def run_checks(ruleset: RuleSet, files: List[FileCtx]) -> Tuple[List[Finding], S
                             rule_id=rule.id, path=f.path, line=line_no, quote=text.strip(),
                             problem="This added line matches the owner-defined check for this rule.",
                             suggestion="Change the line so it follows the rule.",
-                            severity=rule.severity, source="deterministic", rule_text=rule.rule,
+                            severity=rule.severity, source="check", rule_text=rule.rule,
                         ))
         elif check["type"] == "requires_changed_file":
             trigger = re.compile(check["trigger_pattern"]) if check.get("trigger_pattern") else None
@@ -51,6 +51,6 @@ def run_checks(ruleset: RuleSet, files: List[FileCtx]) -> Tuple[List[Finding], S
                 problem=f"This change needs a matching change in {', '.join(required)}, "
                         f"but no changed file in the PR matches.",
                 suggestion=f"Add or update a file matching {', '.join(required)} in this PR.",
-                severity=rule.severity, source="deterministic", kind="missing", rule_text=rule.rule,
+                severity=rule.severity, source="check", kind="missing", rule_text=rule.rule,
             ))
     return findings, decided

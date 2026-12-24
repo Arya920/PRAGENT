@@ -1,4 +1,5 @@
-"""Background review jobs: one worker thread, one review at a time (protects LLM and GitHub rate limits)."""
+"""Background review jobs: one review at a time (protects LLM and GitHub rate limits); inside a review the
+worker models run in parallel. Jobs can be cancelled; failures carry a plain-English explanation."""
 
 from __future__ import annotations
 
@@ -10,12 +11,15 @@ import uuid
 from collections import OrderedDict
 from typing import Any, Callable, Dict, Optional
 
+from .errors import describe
 from .pipeline import Deps, PipelineError, run_review
 from .store import now_iso
 from .trace import Tracer
 
 log = logging.getLogger("pragent.jobs")
 MAX_KEPT_JOBS = 200
+ACTIVITY_IN_SNAPSHOT = 60
+FINAL_STATES = ("done", "failed", "cancelled")
 
 
 class Job:
@@ -31,8 +35,12 @@ class Job:
         self.started_at: Optional[str] = None
         self.finished_at: Optional[str] = None
         self.review_id: Optional[int] = None
-        self.error: Optional[Dict[str, str]] = None
+        self.error: Optional[Dict[str, Any]] = None
         self.partial: Dict[str, Any] = {}
+        self.cancel_requested = False
+
+    def should_stop(self) -> Optional[str]:
+        return "cancelled" if self.cancel_requested else None
 
     def snapshot(self, position: Optional[int] = None) -> Dict[str, Any]:
         trace = self.tracer.snapshot()
@@ -41,7 +49,10 @@ class Job:
             "status": self.status, "created_at": self.created_at, "started_at": self.started_at,
             "finished_at": self.finished_at, "review_id": self.review_id, "error": self.error,
             "queue_position": position, "partial": dict(self.partial),
+            "cancel_requested": self.cancel_requested,
             "steps": trace["steps"],
+            "activity": trace["activity"][-ACTIVITY_IN_SNAPSHOT:],
+            "models": trace["models"],
             "totals": {k: trace[k] for k in ("tokens_in", "tokens_out", "llm_calls", "cache_hits", "seconds",
                                              "model", "provider")},
         }
@@ -77,7 +88,7 @@ class JobManager:
                 return active
             deps = deps or self._deps_factory()
             tracer = Tracer(uuid.uuid4().hex[:12], store=deps.store,
-                            model=deps.llm.model if deps.llm else "none",
+                            model=deps.llm.label if deps.llm else "none",
                             provider=deps.llm.provider if deps.llm else "none")
             job = Job(repo, number, force, tracer, deps)
             self._jobs[job.id] = job
@@ -106,12 +117,26 @@ class JobManager:
             return {j.number: j.status for j in self._jobs.values()
                     if j.repo.lower() == repo.lower() and j.status in ("queued", "running")}
 
+    def cancel(self, job_id: str) -> Optional[Dict[str, Any]]:
+        """Stop a job. A queued job is cancelled at once; a running one stops at its next model call or step."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return None
+            if job.status == "queued":
+                job.status = "cancelled"
+                job.finished_at = now_iso()
+                job.error = describe("cancelled")
+            elif job.status == "running":
+                job.cancel_requested = True
+            return job.snapshot(self._position_locked(job))
+
     def wait(self, job_id: str, timeout: float = 30.0) -> Optional[Dict[str, Any]]:
         """Block until the job finishes (used by tests and the eval harness)."""
         deadline = time.time() + timeout
         while time.time() < deadline:
             snap = self.get(job_id)
-            if snap is None or snap["status"] in ("done", "failed"):
+            if snap is None or snap["status"] in FINAL_STATES:
                 return snap
             time.sleep(0.05)
         return self.get(job_id)
@@ -136,26 +161,29 @@ class JobManager:
                 return
             with self._lock:
                 job = self._jobs.get(job_id)
-            if job is None:
-                continue
+                if job is None or job.status != "queued":
+                    continue
+                job.status = "running"         # claimed under the lock, so a cancel cannot slip in between
+                job.started_at = now_iso()
             self.run_job(job)
 
     def run_job(self, job: Job) -> None:
         job.status = "running"
-        job.started_at = now_iso()
+        job.started_at = job.started_at or now_iso()
         job.tracer.event("job", {"status": "running", "repo": job.repo, "pr": job.number, "force": job.force})
         try:
             deps = job.deps or self._deps_factory()
             job.review_id = self._runner(deps, job.repo, job.number, job.tracer, force=job.force,
-                                         on_partial=lambda p: job.partial.update(p))
+                                         on_partial=lambda p: job.partial.update(p), should_stop=job.should_stop)
             job.status = "done"
         except PipelineError as exc:
-            job.error = {"code": exc.code, "message": exc.message}
-            job.status = "failed"
-        except Exception:  # never leak internals to the UI
+            job.error = describe(exc.code, exc.message)
+            job.status = "cancelled" if exc.code == "cancelled" else "failed"
+            if job.status == "failed":
+                job.tracer.say(f"The review stopped: {job.error['title']}.", "error")
+        except Exception as exc:  # never leak internals to the UI
             log.exception("review job %s failed", job.id)
-            job.error = {"code": "internal_error",
-                         "message": "The review failed unexpectedly. Details are in the server log."}
+            job.error = describe("internal_error", type(exc).__name__)
             job.status = "failed"
         finally:
             job.finished_at = now_iso()

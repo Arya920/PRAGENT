@@ -6,6 +6,7 @@ import { renderLogin } from "./pages/login.js";
 import { renderRepos } from "./pages/repos.js";
 import { renderOverview } from "./pages/overview.js";
 import { renderPull } from "./pages/pr.js";
+import { renderModels } from "./pages/models.js";
 
 const loginRoot = document.getElementById("login-screen");
 const shell = document.getElementById("app-shell");
@@ -22,6 +23,7 @@ const NAME = "[A-Za-z0-9_.-]+";
 const ROUTES = [
   { re: new RegExp(`^#/repo/(${NAME})/(${NAME})/pr/(\\d+)/?$`), render: (m, ctx) => renderPull(view, ctx, `${m[1]}/${m[2]}`, Number(m[3])) },
   { re: new RegExp(`^#/repo/(${NAME})/(${NAME})/?$`), render: (m, ctx) => renderOverview(view, ctx, `${m[1]}/${m[2]}`) },
+  { re: /^#\/models\/?$/, render: (m, ctx) => renderModels(view, ctx) },
   { re: /^#?\/?$/, render: (m, ctx) => renderRepos(view, ctx) },
 ];
 
@@ -36,6 +38,7 @@ function makeCtx() {
       return id;
     },
     refreshSidebar: () => loadSidebar(),
+    refreshStatus: () => loadConfig(),
     config: () => config,
     user: () => user,
     title(text) { document.title = text ? `${text} · PRAgent` : "PRAgent"; },
@@ -62,6 +65,7 @@ function route() {
 
 function markActive(hash) {
   document.getElementById("nav-repos").classList.toggle("active", hash === "#/" || hash === "");
+  document.getElementById("nav-models").classList.toggle("active", hash.startsWith("#/models"));
   sideRepos.querySelectorAll("a").forEach((a) => {
     const target = a.getAttribute("href");
     a.classList.toggle("active", hash === target || hash.startsWith(`${target}/`));
@@ -98,10 +102,15 @@ async function loadConfig() {
     return;
   }
   const llm = config.llm || {};
+  const total = llm.ready_count || 0;
+  const usable = llm.usable_count != null ? llm.usable_count : total;
+  const aiText = !llm.ready ? "not set up" : usable === total ? `${total} model${total === 1 ? "" : "s"} ready`
+    : `${usable} of ${total} models usable`;
   replace(sideStatus,
-    h("div", { class: "status-row" }, h("span", { class: `dot ${llm.ready ? "ok" : "bad"}`, "aria-hidden": "true" }),
-      h("span", {}, h("strong", {}, "LLM: "), llm.ready ? `${llm.provider} ready` : "not configured")),
-    llm.model ? h("div", { class: "model", title: "Model (change in pragent/llm_provider.py)" }, llm.model) : null,
+    h("a", { class: "status-row status-link", href: "#/models", title: "See and test the AI models" },
+      h("span", { class: `dot ${!llm.ready || !usable ? "bad" : usable < total ? "warn" : "ok"}`, "aria-hidden": "true" }),
+      h("span", {}, h("strong", {}, "AI: "), aiText)),
+    llm.model ? h("div", { class: "model", title: "Lead model (change in pragent/llm_provider.py)" }, llm.model) : null,
     h("div", { class: "status-row" }, h("span", { class: "dot ok", "aria-hidden": "true" }),
       h("span", {}, h("strong", {}, "GitHub: "), user ? `@${user.github_login}` : "signed in")));
   replace(banner, (config.messages || []).map((m) => alertBox("warn", null, h("span", { text: m }))));
