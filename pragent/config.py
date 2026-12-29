@@ -83,8 +83,9 @@ def parse_model_specs(entries: Sequence[str], providers: Dict[str, Dict[str, Any
             continue
         seen.add(f"{provider}:{model}")
         key_env = str(info.get("key_env") or "")
-        limits = {k: info.get(k) for k in ("rpm", "tpm", "input_tokens_per_call", "limit_scope", "stream")
-                  if k in info}
+        limits = {k: info.get(k) for k in ("rpm", "tpm", "input_tokens_per_call", "limit_scope", "stream",
+                                           "max_concurrent", "first_token_seconds", "thinking_tokens",
+                                           "request_seconds") if k in info}
         out.append(ModelSpec(provider, model, str(info.get("base_url") or "").rstrip("/"), key_env,
                              _secret(key_env) if key_env else None, limits))
     return out
@@ -106,7 +107,7 @@ class Settings:
     max_files_per_task: int = 4
     max_tasks: int = 30
     max_patch_chars: int = 60_000
-    review_deadline_seconds: float = 600.0
+    review_deadline_seconds: float = 900.0
     llm_wait_cap_seconds: float = 20.0  # longest a single model may sleep for its rate limit before failing over
     pool_wait_cap_seconds: float = 90.0  # longest the pool waits when every model is cooling down
     llm_max_output_tokens: int = 4096

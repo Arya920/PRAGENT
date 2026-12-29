@@ -169,7 +169,8 @@ class Tracer:
         with self._lock:
             target = self._step(step)
             for r in results:
-                label = f"{r.provider}:{r.model}" if getattr(r, "provider", "") else r.model
+                label = r.label if hasattr(r, "label") else (
+                    f"{r.provider}:{r.model}" if getattr(r, "provider", "") else r.model)
                 usage = self.models.setdefault(label, {"model": label, "calls": 0, "tokens_in": 0, "tokens_out": 0,
                                                        "cache_hits": 0, "seconds": 0.0, "purposes": {}})
                 usage["calls"] += 1

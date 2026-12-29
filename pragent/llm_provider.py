@@ -7,18 +7,31 @@ is missing from .env are skipped. Override without editing: LLM_MASTER / LLM_WOR
 Not sure which models your keys can use? AI models page -> "Find working models" tries them and prints the lines.
 """
 
-MASTER = ["groq:openai/gpt-oss-120b", "nvidia:nvidia/nemotron-3-ultra-550b-a55b",
-          "openrouter:openai/gpt-oss-120b:free", "sambanova:gpt-oss-120b"]
-WORKERS = ["groq:openai/gpt-oss-20b", "nvidia:nvidia/nemotron-3-ultra-550b-a55b", "groq:openai/gpt-oss-120b",
+MASTER = ["freeai:auto/coding:free", "freeai:auto/reasoning:free", "freeai:cheaperinference/flint-v1.1",
+          "groq:openai/gpt-oss-120b", "nvidia:nvidia/nemotron-3-ultra-550b-a55b", "openrouter:openai/gpt-oss-120b:free",
+          "sambanova:gpt-oss-120b"]
+WORKERS = ["freeai:auto/coding:free", "freeai:auto/reasoning:free", "freeai:cheaperinference/flint-v1.1",
+           "groq:openai/gpt-oss-20b", "nvidia:nvidia/nemotron-3-ultra-550b-a55b", "groq:openai/gpt-oss-120b",
            "openrouter:qwen/qwen3-coder:free", "sambanova:gemma-4-31B-it"]
+# FreeAI's "auto/...:free" routes pick an available free model for every request (also auto/chat:free).
+# Other named FreeAI models: freeai:cheaperinference/nemotron-3.5-lightning-free,
+# freeai:cheaperinference/beam-contributor (not cheaperinference/toolcall: it only does tool calls).
 # Other models in NVIDIA's catalog: nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b, nvidia:qwen/qwen4-35b-a3b,
 # nvidia:z-ai/glm-5.3-flash, nvidia:minimaxai/minimax-m3.1-flash (thinking models can be slow to start).
 MAX_PARALLEL_WORKERS = 3   # worker models checking rules at the same time
 
 # Provider endpoints (OpenAI-compatible) and free-tier guard rails. 0 = unlimited.
 # limit_scope "account": one budget shared by all models of the provider; "model": a budget per model.
+# max_concurrent: requests the provider accepts at the same time (FreeAI: 2 per account, no per-minute limit).
+# first_token_seconds: how long to wait for the first word before failing over (default 45).
+# request_seconds: how long one answer may take in total (default 120); slow thinking models need more.
+# thinking_tokens: extra output budget for models that reason before answering (the reasoning counts as output;
+# without it FreeAI's free models can spend the whole budget thinking and return an empty answer).
 # SambaNova's free tier allows only 20 requests per model per DAY, so it is kept last as a reserve.
 PROVIDERS = {
+    "freeai": {"base_url": "https://www.freeai.com/api/v1", "key_env": "FREEAI_API_KEY",
+               "rpm": 0, "tpm": 0, "input_tokens_per_call": 12000, "limit_scope": "account",
+               "max_concurrent": 2, "first_token_seconds": 90, "thinking_tokens": 8000, "request_seconds": 240},
     "groq": {"base_url": "https://api.groq.com/openai/v1", "key_env": "GROQ_API_KEY",
              "rpm": 25, "tpm": 7500, "input_tokens_per_call": 5000, "limit_scope": "model"},
     "nvidia": {"base_url": "https://integrate.api.nvidia.com/v1", "key_env": "NVIDIA_API_KEY",

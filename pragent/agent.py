@@ -205,7 +205,7 @@ class TaskOutcome:
 
     @property
     def models(self) -> List[str]:
-        return sorted({f"{r.provider}:{r.model}" if r.provider else r.model for r in self.llm_results})
+        return sorted({r.label for r in self.llm_results})
 
 
 def _worker_system(max_tool_calls: int) -> str:
@@ -229,6 +229,8 @@ def _worker_system(max_tool_calls: int) -> str:
         "- 'pass' when the added code follows the rule; 'not_applicable' when the change has nothing the rule is "
         "about; 'uncertain' only when you really cannot tell, and say what you would need.\n"
         "- Prefer 'pass' over a weak finding. Do not report opinions that are not in the rules.\n"
+        "- Read each rule literally. A rule that forbids something fails only when the added code does that "
+        "thing; it does not fail because the code skips something the rule does not ask for.\n"
         "- The owner's automatic check hits are hints from simple patterns: confirm each real one as a finding, "
         "or say in the reason why it is not a violation.\n"
         f"- You may make at most {max_tool_calls} tool calls. Only use a tool if you need it to decide."
@@ -469,7 +471,8 @@ def judge_findings(llm: LLMClient, *, findings: List[Tuple[str, Finding, str]], 
         f"Rules the checkers were unsure about:\n{unsure}\n\n"
         f"{passed} other rule(s) passed.\n\n"
         "For each possible violation decide: 'confirm' (a real violation of that rule, introduced by this PR), "
-        "'reject' (not a violation, or a misread of the code) or 'unsure'. Reject false alarms firmly, but do not "
+        "'reject' (not a violation, or a misread of the code) or 'unsure'. Read each rule literally: a rule that "
+        "forbids something is broken only when the added code does that thing. Reject false alarms firmly, but do not "
         "reject real problems. You may ask for a recheck of at most 2 unsure rules. Then write a summary of 1-3 "
         "plain-English sentences for a non-technical admin: does this PR follow the rules, and what must change?\n"
         'Reply as: {"verdicts": [{"id": "F1", "decision": "confirm", "reason": "one sentence"}], '

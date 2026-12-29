@@ -13,6 +13,7 @@ import json
 import re
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from email.utils import parsedate_to_datetime
@@ -29,7 +30,7 @@ _DURATION_RE = re.compile(r"(\d+(?:\.\d+)?)(ms|h|m|s)")
 STOP_CODES = ("cancelled", "review_deadline")
 _MODEL_GONE = ("model not found", "model_not_found", "does not exist", "decommissioned", "not a valid model",
                "unknown model", "no endpoints found", "invalid model", "model is not available", "not found for account",
-               "no such model", "is not supported")
+               "no such model", "is not supported", "model_not_free", "not on the free list")
 _TOO_LARGE = ("context length", "context_length", "maximum context", "too many tokens", "request too large",
               "reduce the length", "prompt is too long", "input is too long", "context window")
 _POLICY = ("data policy", "settings/privacy", "privacy settings", "guardrail restrictions")
@@ -40,7 +41,14 @@ _SECRET_BITS = [(re.compile(r"\b(account|organi[sz]ation|org|user|project|key)\b
                             re.I), r"\1\2\3…\3"),
                 (re.compile(r"['\"][\w.\-]{12,}['\"]"), "'…'"),
                 (re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I), "…"),
-                (re.compile(r"\b(?:sk|nvapi|gsk)[-_][\w\-]{8,}", re.I), "[key]")]
+                (re.compile(r"\b(?:sk|nvapi|gsk|fai)[-_][\w\-]{8,}", re.I), "[key]")]
+# Gateways such as FreeAI name their errors instead of numbering them, also inside a streamed reply.
+_CODE_STATUS = {"task_limit": 429, "rate_limit_exceeded": 429, "unauthenticated": 401, "invalid_api_key": 401,
+                "model_access_denied": 403, "model_not_free": 404, "model_not_found": 404,
+                "context_length_exceeded": 413, "output_limit_exceeded": 413, "request_too_large": 413,
+                "upstream_timeout": 504, "time_limit": 504, "upstream_error": 502, "no_free_candidates": 503,
+                "server_error": 500}
+TASK_LIMIT_WAIT = 5.0   # FreeAI "task_limit": both parallel slots of the account are busy (e.g. another app)
 
 
 class LLMError(Exception):
@@ -77,6 +85,13 @@ class LLMResult:
     purpose: str = ""
     provider: str = ""
     first_seconds: Optional[float] = None   # time until the model started answering (streamed replies)
+    served_model: str = ""                  # the model that really answered, when a router picked another one
+
+    @property
+    def label(self) -> str:
+        """'provider:model', plus '→ served-model' when a router such as FreeAI's auto/... picked the model."""
+        base = f"{self.provider}:{self.model}" if self.provider else self.model
+        return f"{base} → {self.served_model}" if self.served_model else base
 
 
 def estimate_tokens(text: str) -> int:
@@ -221,6 +236,8 @@ def _unavailable_reason(provider: str, text: str) -> str:
         return "the provider does not know this model ID"
     if "decommissioned" in low:
         return "the provider has retired this model"
+    if "model_not_free" in low or "not on the free list" in low:
+        return "this model is not on the provider's free list"
     return clean_detail(text) or "the provider does not offer this model to your account"
 
 
@@ -257,6 +274,12 @@ def classify_http(status: int, detail: str, label: str) -> LLMError:
     return LLMError("llm_bad_request", f"{label} refused the request (HTTP {status}){tail}", model=label)
 
 
+def _code_note(err: Dict[str, Any]) -> str:
+    """' (no_free_candidates: models_on_cooldown)' when a gateway names its error (FreeAI), else ''."""
+    bits = [str(err[k]) for k in ("code", "reason") if isinstance(err.get(k), str) and err[k] and not err[k].isdigit()]
+    return f" ({': '.join(bits)})" if bits else ""
+
+
 def _error_text(resp) -> str:
     try:
         data = resp.json()
@@ -267,7 +290,7 @@ def _error_text(resp) -> str:
         if isinstance(err, dict):
             meta = err.get("metadata") if isinstance(err.get("metadata"), dict) else {}
             raw = meta.get("raw") if isinstance(meta.get("raw"), str) else ""
-            return (str(err.get("message", "")) + (" " + raw if raw else ""))[:300]
+            return (str(err.get("message", "")) + (" " + raw if raw else "") + _code_note(err))[:300]
         if isinstance(err, str):
             return err[:300]
         return str(data.get("detail") or data.get("message") or "")[:300]
@@ -280,6 +303,13 @@ def _clock_text(epoch: float) -> str:
 
 def _host(url: str) -> str:
     return urlparse(url).netloc or url
+
+
+def _served_by(requested: str, served: str) -> str:
+    """The answering model's name when a router (FreeAI auto/...) picked a different one than requested."""
+    def norm(name: str) -> str:
+        return name.strip().lower().rsplit("/", 1)[-1].split(":", 1)[0]
+    return served.strip() if served and served.strip() and norm(served) != norm(requested) else ""
 
 
 def _close(resp: Any) -> None:
@@ -298,14 +328,50 @@ def _is_event_stream(resp: Any) -> bool:
 
 
 class RateGate:
-    """Client-side sliding-window limiter (requests and tokens per minute), shared by every user of one budget."""
+    """Client-side limits shared by every user of one budget: a sliding window of requests and tokens per minute,
+    and, for providers that cap parallel requests (FreeAI), how many requests may be in flight at once."""
 
-    def __init__(self, rpm: int = 0, tpm: int = 0, clock: Callable[[], float] = time.time):
+    def __init__(self, rpm: int = 0, tpm: int = 0, clock: Callable[[], float] = time.time, concurrent: int = 0):
         self.rpm = int(rpm or 0)
         self.tpm = int(tpm or 0)
+        self.concurrent = int(concurrent or 0)
         self._clock = clock
         self._window: List[Tuple[float, int]] = []
         self._lock = threading.Lock()
+        self._freed = threading.Condition(self._lock)
+        self._active = 0
+
+    @property
+    def full(self) -> bool:
+        """Every parallel slot is taken, so a new request would have to queue."""
+        return bool(self.concurrent) and self._active >= self.concurrent
+
+    @contextmanager
+    def slot(self, max_wait: float, should_stop: Optional[Callable[[], Optional[str]]] = None, label: str = ""):
+        """Hold one parallel slot for the length of a request; waits (stoppable) while all slots are taken."""
+        if not self.concurrent:
+            yield
+            return
+        end = time.monotonic() + max(0.0, max_wait)
+        with self._freed:
+            while self._active >= self.concurrent:
+                code = should_stop() if should_stop else None
+                if code:
+                    raise LLMError(code, "The review was cancelled." if code == "cancelled" else
+                                   "The review ran out of time.")
+                left = end - time.monotonic()
+                if left <= 0:
+                    raise RateLimitError(f"{label or 'The provider'} is already answering {self.concurrent} "
+                                         "requests (its limit at one time).", self._clock() + TASK_LIMIT_WAIT,
+                                         model=label)
+                self._freed.wait(min(left, 1.0))
+            self._active += 1
+        try:
+            yield
+        finally:
+            with self._freed:
+                self._active -= 1
+                self._freed.notify()
 
     def _wait(self, now: float, tokens: int) -> float:
         self._window = [(t, n) for t, n in self._window if now - t < 60]
@@ -404,14 +470,18 @@ class OpenAICompatibleClient(LLMClient):
         self.input_tokens_per_call = int(limits.get("input_tokens_per_call") or 12000)
         self.limit_scope = str(limits.get("limit_scope") or "model")
         self.stream = bool(limits.get("stream", True))
-        self.gate = gate or RateGate(int(limits.get("rpm") or 0), int(limits.get("tpm") or 0), clock)
+        self.gate = gate or RateGate(int(limits.get("rpm") or 0), int(limits.get("tpm") or 0), clock,
+                                     int(limits.get("max_concurrent") or 0))
         self.cache = cache
         self._session = session
         self._local = threading.local()
         self.wait_cap = wait_cap
         self.max_tokens = max_tokens
         self.timeout = timeout
-        self.first_token_timeout = first_token_timeout
+        self.first_token_timeout = float(limits.get("first_token_seconds") or first_token_timeout)
+        # Thinking models spend part of max_tokens on reasoning before the answer; this is extra room for it.
+        self.thinking_tokens = int(limits.get("thinking_tokens") or 0)
+        self.request_seconds = float(limits.get("request_seconds") or 0)   # overrides the pool's per-call limit
         self._sleep = sleep
         self._clock = clock
 
@@ -440,7 +510,7 @@ class OpenAICompatibleClient(LLMClient):
              timeout: Optional[float] = None, use_cache: bool = True, first_token_timeout: Optional[float] = None,
              should_stop: Optional[Callable[[], Optional[str]]] = None) -> LLMResult:
         body = {"model": self.model, "messages": messages, "temperature": 0,
-                "max_tokens": int(max_tokens or self.max_tokens)}
+                "max_tokens": int(max_tokens or self.max_tokens) + self.thinking_tokens}
         key = hashlib.sha256(json.dumps(body, sort_keys=True).encode("utf-8")).hexdigest()
         if self.cache is not None and use_cache:
             hit = self.cache.cache_get(key)
@@ -449,6 +519,15 @@ class OpenAICompatibleClient(LLMClient):
                                  self.model, 0.0, purpose, self.provider)
         total = max(5.0, float(timeout or self.timeout))
         first = min(total, max(5.0, float(first_token_timeout or self.first_token_timeout)))
+        with self.gate.slot(total, should_stop, self.label):
+            result = self._post(body, messages, purpose, total, first, should_stop)
+        if self.cache is not None:
+            self.cache.cache_put(key, {"text": result.text, "tokens_in": result.tokens_in,
+                                       "tokens_out": result.tokens_out})
+        return result
+
+    def _post(self, body: Dict[str, Any], messages: Messages, purpose: str, total: float, first: float,
+              should_stop: Optional[Callable[[], Optional[str]]]) -> LLMResult:
         payload = dict(body, stream=True) if self.stream else body
         started = self._clock()
         for attempt in range(3):
@@ -468,6 +547,8 @@ class OpenAICompatibleClient(LLMClient):
             if status == 429:
                 wait = parse_wait_seconds(dict(resp.headers))
                 detail = _error_text(resp)
+                if wait is None and "task_limit" in detail.lower():
+                    wait = TASK_LIMIT_WAIT
                 if wait is not None and wait <= min(self.wait_cap, 10.0) and attempt < 2:
                     self._sleep(wait)
                     continue
@@ -488,7 +569,15 @@ class OpenAICompatibleClient(LLMClient):
                 raw_text = getattr(resp, "text", "") or ""
                 lines = raw_text.splitlines() if raw_text.lstrip().startswith("data:") else None
             if lines is not None:
-                text, usage, finish, first_at = self._read_events(lines, resp, started, first, total, should_stop)
+                try:
+                    text, usage, finish, first_at, served = self._read_events(lines, resp, started, first, total,
+                                                                              should_stop)
+                except LLMError as err:
+                    # A router (FreeAI) reports a failed upstream model inside the stream: worth one more try.
+                    if err.code == "llm_server_error" and not err.started and attempt == 0:
+                        self._sleep(2.0)
+                        continue
+                    raise
             else:
                 try:
                     data = resp.json()
@@ -501,20 +590,18 @@ class OpenAICompatibleClient(LLMClient):
                 text = ((choice.get("message") or {}).get("content")) or ""
                 usage = (data.get("usage") if isinstance(data, dict) else None) or {}
                 finish, first_at = choice.get("finish_reason") or "", None
+                served = str(data.get("model") or "") if isinstance(data, dict) else ""
             text = strip_reasoning(text)
             if not text:
                 why = " (it spent all its output tokens thinking)" if finish == "length" else ""
                 raise LLMError("llm_empty", f"{self.label} returned an empty answer{why}.", model=self.label)
-            result = LLMResult(text=text,
-                               tokens_in=int(usage.get("prompt_tokens") or messages_tokens(messages)),
-                               tokens_out=int(usage.get("completion_tokens") or estimate_tokens(text)),
-                               cached=False, model=self.model, seconds=round(self._clock() - started, 2),
-                               purpose=purpose, provider=self.provider,
-                               first_seconds=round(first_at - started, 2) if first_at else None)
-            if self.cache is not None:
-                self.cache.cache_put(key, {"text": text, "tokens_in": result.tokens_in,
-                                           "tokens_out": result.tokens_out})
-            return result
+            return LLMResult(text=text,
+                             tokens_in=int(usage.get("prompt_tokens") or messages_tokens(messages)),
+                             tokens_out=int(usage.get("completion_tokens") or estimate_tokens(text)),
+                             cached=False, model=self.model, seconds=round(self._clock() - started, 2),
+                             purpose=purpose, provider=self.provider,
+                             first_seconds=round(first_at - started, 2) if first_at else None,
+                             served_model=_served_by(self.model, served))
         raise LLMError("llm_server_error", f"{self.label}: the provider kept failing.", model=self.label)
 
     def _no_start(self, seconds: float) -> LLMError:
@@ -523,11 +610,12 @@ class OpenAICompatibleClient(LLMClient):
 
     def _read_events(self, lines: Any, resp: Any, started: float, first: float, total: float,
                      should_stop: Optional[Callable[[], Optional[str]]]
-                     ) -> Tuple[str, Dict[str, Any], str, Optional[float]]:
-        """Read a server-sent-events reply: (text, usage, finish_reason, time of the first word)."""
+                     ) -> Tuple[str, Dict[str, Any], str, Optional[float], str]:
+        """Read a server-sent-events reply: (text, usage, finish_reason, time of the first word, served model)."""
         parts: List[str] = []
         usage: Dict[str, Any] = {}
         finish = ""
+        served = ""
         first_at: Optional[float] = None
         try:
             for raw in lines:
@@ -555,6 +643,7 @@ class OpenAICompatibleClient(LLMClient):
                     continue
                 if chunk.get("error"):
                     raise self._body_error(chunk["error"])
+                served = str(chunk.get("model") or served)
                 usage = chunk.get("usage") or (chunk.get("x_groq") or {}).get("usage") or usage
                 for choice in chunk.get("choices") or []:
                     delta = (choice or {}).get("delta") or (choice or {}).get("message") or {}
@@ -572,16 +661,19 @@ class OpenAICompatibleClient(LLMClient):
                            model=self.label, started=first_at is not None)
         finally:
             _close(resp)
-        return "".join(parts), usage, finish, first_at
+        return "".join(parts), usage, finish, first_at, served
 
     def _body_error(self, error: Any) -> LLMError:
-        """An error object inside a 200 reply or a stream (OpenRouter does this)."""
+        """An error object inside a 200 reply or a stream (OpenRouter and FreeAI do this)."""
         err = error if isinstance(error, dict) else {"message": str(error)}
         code = err.get("code")
-        code = int(code) if isinstance(code, int) or (isinstance(code, str) and code.isdigit()) else 502
+        if isinstance(code, int) or (isinstance(code, str) and code.isdigit()):
+            code = int(code)
+        else:
+            code = _CODE_STATUS.get(str(code or "").lower(), 502)
         meta = err.get("metadata") if isinstance(err.get("metadata"), dict) else {}
         raw = meta.get("raw") if isinstance(meta.get("raw"), str) else ""
-        message = (str(err.get("message", "")) + (" " + raw if raw else ""))[:300]
+        message = (str(err.get("message", "")) + (" " + raw if raw else "") + _code_note(err))[:300]
         if code == 429:
             return self._rate_limited(None, message)
         return classify_http(code, message, self.label)
@@ -590,7 +682,7 @@ class OpenAICompatibleClient(LLMClient):
         low = (detail or "").lower()
         daily = (wait or 0) > 3600 or any(k in low for k in ("per day", "per-day", "daily", "rpd", "tpd"))
         if wait is None:
-            wait = 3600.0 if daily else 30.0
+            wait = 3600.0 if daily else TASK_LIMIT_WAIT if "task_limit" in low else 30.0
         retry_at = self._clock() + wait
         what = "used up its daily free limit" if daily else "is rate-limited"
         return RateLimitError(f"{self.label} {what}; free again at {_clock_text(retry_at)}.", retry_at,
@@ -830,6 +922,7 @@ class ModelPool(LLMClient):
     def _pick(self, tokens: int, excluded: Dict[str, str]) -> Tuple[Optional[LLMClient], Optional[float]]:
         waits: List[Tuple[float, int, LLMClient]] = []
         oversize: List[LLMClient] = []
+        queued: List[LLMClient] = []
         for index, client in enumerate(self.clients):
             if client.label in excluded:
                 continue
@@ -841,9 +934,14 @@ class ModelPool(LLMClient):
                 continue
             gate_wait = client.gate.wait_time(tokens) if client.gate else 0.0
             wait = max(wait, gate_wait)
+            if wait <= 2.0 and client.gate is not None and client.gate.full:
+                queued.append(client)       # all its parallel slots are busy: use it only if nothing else is free
+                continue
             if wait <= 2.0:
                 return client, wait
             waits.append((wait, index, client))
+        if queued:
+            return queued[0], 0.0
         if waits:
             wait, _, client = min(waits, key=lambda w: (w[0], w[1]))
             return client, wait
@@ -852,7 +950,7 @@ class ModelPool(LLMClient):
         return None, None
 
     def _call(self, client: LLMClient, messages: Messages, purpose: str, max_tokens: Optional[int]) -> LLMResult:
-        timeout = self.timeout
+        timeout = float(getattr(client, "request_seconds", 0) or self.timeout)
         if self._deadline is not None:
             left = self._deadline - self._clock()
             if left < 5:
@@ -965,7 +1063,8 @@ def make_client(spec, settings, cache: Any = None, gates: Optional[Dict[str, Rat
     scope = str(limits.get("limit_scope") or "model")
     gate_key = spec.provider if scope == "account" else spec.label
     if gate_key not in gates:
-        gates[gate_key] = RateGate(int(limits.get("rpm") or 0), int(limits.get("tpm") or 0))
+        gates[gate_key] = RateGate(int(limits.get("rpm") or 0), int(limits.get("tpm") or 0),
+                                   concurrent=int(limits.get("max_concurrent") or 0))
     return OpenAICompatibleClient(base_url=spec.base_url, api_key=spec.api_key, model=spec.model,
                                   provider=spec.provider, limits=limits, cache=cache, gate=gates[gate_key],
                                   wait_cap=settings.llm_wait_cap_seconds, max_tokens=settings.llm_max_output_tokens,
@@ -1039,7 +1138,7 @@ def ping(client: LLMClient, timeout: float = 60.0, first_token: float = 40.0) ->
 # Model ids that are not chat models (embeddings, guards, speech, vision-only tools ...).
 _NOT_CHAT = re.compile(r"embed|rerank|retriev|guard|safety|reward|clip|whisper|tts|speech|audio|transcri|translat|"
                        r"detector|pii|decision|decider|calibrat|parse|ocr|image|video|cosmos|starcoder|bge|\be5-|"
-                       r"gliner|moderation|flux|diffusion", re.I)
+                       r"gliner|moderation|flux|diffusion|toolcall", re.I)
 _FAMILIES = ("gpt-oss", "coder", "qwen", "glm", "kimi", "deepseek", "nemotron", "minimax", "llama", "gemma",
              "mistral", "step", "inkling", "laguna")
 _SIZE_RE = re.compile(r"(\d+(?:\.\d+)?)b\b", re.I)
@@ -1058,11 +1157,11 @@ def chat_candidates(provider: str, ids: Sequence[str], skip: Sequence[str] = (),
             continue
         found.append(mid)
 
-    def rank(mid: str) -> Tuple[int, int, str]:
+    def rank(mid: str) -> Tuple[int, int, int, str]:
         low = mid.lower()
         size = _SIZE_RE.search(low.split("/")[-1])
         small = 1 if size and float(size.group(1)) < 14 else 0
         family = next((i for i, f in enumerate(_FAMILIES) if f in low), len(_FAMILIES))
-        return small, family, low
+        return 0 if low.startswith("auto/") else 1, small, family, low   # routers that pick a free model first
 
     return sorted(found, key=rank)[:limit]

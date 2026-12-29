@@ -1,12 +1,13 @@
 import json
+import threading
 from datetime import datetime, timezone
 
 import pytest
 import requests
 
 from pragent.config import Settings, parse_model_specs
-from pragent.llm import (FakeLLM, Health, LLMError, LLMJSONError, ModelPool, OpenAICompatibleClient, RateLimitError,
-                         build_pools, chat_candidates, extract_json, parse_wait_seconds, ping)
+from pragent.llm import (FakeLLM, Health, LLMError, LLMJSONError, ModelPool, OpenAICompatibleClient, RateGate,
+                         RateLimitError, build_pools, chat_candidates, extract_json, parse_wait_seconds, ping)
 from pragent.store import Store
 from tests.fixtures.record_github import FakeResponse
 
@@ -218,6 +219,85 @@ def test_provider_reasons_are_kept_and_secrets_are_not():
     assert "nvapi-" not in seen[2][1] and "no longer free" in seen[3][1]
 
 
+def test_freeai_router_error_in_stream_is_retried_once_and_the_answering_model_is_kept():
+    def no_model():
+        return FakeStream([": keep-alive", sse({"error": {"code": "no_free_candidates", "reason": "models_on_cooldown",
+                                                          "message": "No free model can take this right now."}})])
+    answer = FakeStream([sse({"model": "nemotron-3.5-lightning-free", "choices": [{"delta": {"content": "ok"}}]}),
+                         "data: [DONE]"])
+    client, session, sleeps = make_client([no_model(), answer, no_model(), no_model()], provider="freeai")
+    result = client.send([{"role": "user", "content": "a"}])
+    assert (result.text, result.served_model, result.label) == ("ok", "nemotron-3.5-lightning-free",
+                                                                "freeai:m → nemotron-3.5-lightning-free")
+    assert sleeps == [2.0] and session.calls == 2
+    with pytest.raises(LLMError) as err:
+        client.send([{"role": "user", "content": "b"}])
+    assert err.value.code == "llm_server_error" and "(no_free_candidates: models_on_cooldown)" in err.value.message
+    assert session.calls == 4
+
+
+def test_freeai_named_errors_task_limit_waits_and_model_not_free_is_unavailable():
+    busy = FakeResponse(429, {"error": {"code": "task_limit", "message": "Too many active tasks."}})
+    not_free = FakeResponse(400, {"error": {"code": "model_not_free", "message": "That model is not free."}})
+    bad_key = FakeResponse(401, {"error": {"code": "unauthenticated", "message": "Bad key fai_" + "q" * 30}})
+    client, session, sleeps = make_client([busy, ok(), not_free, bad_key], provider="freeai",
+                                          limits={"first_token_seconds": 90, "thinking_tokens": 8000})
+    assert client.first_token_timeout == 90
+    assert client.send([{"role": "user", "content": "a"}], max_tokens=2000).text == "hello" and sleeps == [5.0]
+    assert session.sent[0]["json"]["max_tokens"] == 10000          # room to think before the 2000-token answer
+    codes = []
+    for prompt in ("b", "c"):
+        with pytest.raises(LLMError) as err:
+            client.send([{"role": "user", "content": prompt}])
+        codes.append(err.value.code)
+        assert "fai_" not in err.value.message
+    assert codes == ["llm_model_unavailable", "llm_auth"]
+
+
+def test_parallel_slots_queue_extra_requests_and_the_pool_prefers_a_model_with_a_free_slot():
+    gate = RateGate(concurrent=2)
+    first, second = gate.slot(1), gate.slot(1)
+    first.__enter__()
+    second.__enter__()
+    assert gate.full
+    with pytest.raises(RateLimitError):
+        with gate.slot(0):
+            pass
+    with pytest.raises(LLMError) as err:
+        with gate.slot(5, should_stop=lambda: "cancelled"):
+            pass
+    assert err.value.code == "cancelled"
+
+    busy = fake("busy", {"who": "busy"}, provider="freeai")
+    busy.gate = gate
+    free = fake("free", {"who": "free"}, provider="groq")
+    assert pool_of([busy, free])[0].complete_json(MSG)[0]["who"] == "free"
+    assert pool_of([busy])[0].complete_json(MSG)[0]["who"] == "busy"    # nothing else: queue for a slot
+
+    entered = threading.Event()
+
+    def third():
+        with gate.slot(5):
+            entered.set()
+
+    waiter = threading.Thread(target=third)
+    waiter.start()
+    assert not entered.wait(0.2)
+    second.__exit__(None, None, None)
+    assert entered.wait(3)
+    waiter.join(3)
+    first.__exit__(None, None, None)
+    assert not gate.full and gate._active == 0
+
+
+def test_a_slow_thinking_provider_gets_its_own_answer_time_limit():
+    clock = Clock()
+    words = [sse({"choices": [{"delta": {"content": "x"}}]})] * 15         # 150 seconds of writing
+    client, _, _ = make_client([FakeStream(words, clock, step=10)], clock=clock, limits={"request_seconds": 240})
+    pool, _ = pool_of([client], clock=clock, timeout=120)
+    assert pool.complete(MSG).text == "x" * 15
+
+
 def test_chat_candidates_skip_non_chat_models_and_rank_small_ones_last():
     ids = ["nvidia/nv-embedqa-e5-v5", "meta/llama-guard-4-12b", "google/gemma-3-4b-it", "zzz/other-70b",
            "openai/whisper-large-v3", "qwen/qwen4-35b-a3b", "nvidia/nemotron-3-ultra-550b-a55b"]
@@ -225,6 +305,8 @@ def test_chat_candidates_skip_non_chat_models_and_rank_small_ones_last():
         ["qwen/qwen4-35b-a3b", "zzz/other-70b", "google/gemma-3-4b-it"]
     assert chat_candidates("openrouter", ["openai/gpt-oss-120b", "openai/gpt-oss-120b:free",
                                           "x/text-embed:free"]) == ["openai/gpt-oss-120b:free"]
+    assert chat_candidates("freeai", ["cheaperinference/toolcall", "cheaperinference/flint-v1.1",
+                                      "auto/coding:free"]) == ["auto/coding:free", "cheaperinference/flint-v1.1"]
 
 
 # --------------------------------------------------------------------------- pool: failover and health

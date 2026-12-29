@@ -37,7 +37,7 @@ _TOKEN_RE = re.compile(r"^[A-Za-z0-9_.\-]{20,255}$")
 _PUBLIC_ENDPOINTS = {"health", "config", "get_session", "sign_in", "resume_session", "sign_out", "list_profiles",
                      "forget_profile"}
 # How many not-yet-configured models "Find working models" tries per provider (each try is one real request).
-DISCOVER_LIMITS = {"nvidia": 6, "groq": 5, "openrouter": 6, "sambanova": 3}
+DISCOVER_LIMITS = {"freeai": 4, "nvidia": 6, "groq": 5, "openrouter": 6, "sambanova": 3}
 
 # Windows can map .js to text/plain in the registry, which breaks ES modules in the browser.
 mimetypes.add_type("application/javascript", ".js")
@@ -345,9 +345,13 @@ def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClien
             if err.code in ("llm_auth", "llm_unreachable", "llm_quota"):
                 return out
         trials: List[Tuple[LLMClient, bool, int]] = []
+        # Models of one account share its limits (FreeAI: 2 requests at a time), also while discovering.
+        gates: Dict[str, Any] = {provider: e["client"].gate for e in configured
+                                 if e["client"] is not None and e["client"].limit_scope == "account"
+                                 and e["client"].gate is not None}
         for entry in configured:
             spec = settings.provider_spec(provider, entry["model"])
-            client = entry["client"] or (make_client(spec, settings) if spec else None)
+            client = entry["client"] or (make_client(spec, settings, gates=gates) if spec else None)
             if client is not None:
                 trials.append((client, True, len(trials)))
         extra = chat_candidates(provider, ids, skip=[e["model"] for e in configured],
@@ -355,7 +359,7 @@ def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClien
         for rank, model in enumerate(extra):
             spec = settings.provider_spec(provider, model)
             if spec is not None:
-                trials.append((make_client(spec, settings), False, 100 + rank))
+                trials.append((make_client(spec, settings, gates=gates), False, 100 + rank))
         if not trials:
             return out
         with ThreadPoolExecutor(max_workers=min(3, len(trials))) as pool:

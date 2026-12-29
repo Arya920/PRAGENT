@@ -13,7 +13,7 @@ const STATE = {
   unused: ["Not in use", ""],
 };
 const ROLE = { master: ["Lead", "brown"], worker: ["Worker", "info"] };
-const PROVIDER = { nvidia: "NVIDIA", groq: "Groq", openrouter: "OpenRouter", sambanova: "SambaNova", ollama: "Ollama" };
+const PROVIDER = { freeai: "FreeAI", nvidia: "NVIDIA", groq: "Groq", openrouter: "OpenRouter", sambanova: "SambaNova", ollama: "Ollama" };
 
 // The user is already on the AI models page, so hints pointing here are left out.
 const usefulHint = (e) => (e && e.hints || []).find((x) => !x.startsWith("Open AI models"));

@@ -15,8 +15,9 @@ requests, and click one to get:
 The rule review is an **agentic flow** (see section 5): a *lead* model plans the review, several *worker*
 models check the rules in parallel with read-only tools (read the diff, read files, search the code), and
 the lead model double-checks what they found. Every problem must also pass a verification gate (the rule
-exists, the line was added by this PR, the quoted code matches) before it is shown. Models from NVIDIA,
-Groq and OpenRouter can be mixed; when one is down, rate-limited or slow, PRAgent switches to the next.
+exists, the line was added by this PR, the quoted code matches) before it is shown. Models from FreeAI,
+NVIDIA, Groq, OpenRouter and SambaNova can be mixed; when one is down, rate-limited or slow, PRAgent
+switches to the next.
 
 ```
 Repositories ──► Repository overview ──────────────────► Pull request page
@@ -60,6 +61,7 @@ with placeholders:
 ```powershell
 @"
 GITHUB_TOKEN=your_github_token_here
+FREEAI_API_KEY=your_freeai_api_key_here
 NVIDIA_API_KEY=your_nvidia_api_key_here
 GROQ_API_KEY=your_groq_api_key_here
 OPENROUTER_API_KEY=your_openrouter_api_key_here
@@ -74,7 +76,8 @@ Then replace the placeholders you need. A value that still starts with `your_` c
 
 | Variable | Needed? | Where to get it |
 | --- | --- | --- |
-| `GROQ_API_KEY` | At least one of the AI keys | https://console.groq.com (free tier). Fast and reliable; first in the default lists. |
+| `FREEAI_API_KEY` | At least one of the AI keys (recommended) | https://www.freeai.com: sign in, then **Settings → API** (starts with `fai_`). Free, with no per-minute or daily limit, but at most **2 requests at a time** per account (PRAgent queues the rest or uses another provider). Its `auto/...:free` routes pick an available free model for each request; the review shows which model answered. **Privacy:** prompts (the PR diff and code) are sent to the model providers FreeAI routes to, and some may train on them, so do not use it on confidential code. First in the default lists. |
+| `GROQ_API_KEY` | At least one of the AI keys | https://console.groq.com (free tier). Fast and reliable. |
 | `NVIDIA_API_KEY` | Recommended | https://build.nvidia.com: sign in, open any model, then **Get API Key** (starts with `nvapi-`). Free. |
 | `OPENROUTER_API_KEY` | Recommended | https://openrouter.ai (models ending in `:free` cost nothing). **Also open https://openrouter.ai/settings/privacy and allow the free model endpoints**, otherwise every `:free` model answers *404 No endpoints found matching your data policy*. |
 | `SAMBA_NOVA_API_KEY` | Optional | https://cloud.sambanova.ai (free tier: only `gpt-oss-120b` and `gemma-4-31B-it`, 20 requests per minute and **20 requests per day** per model, so it is kept last as a reserve). |
@@ -96,15 +99,17 @@ Restart the app after editing `.env`.
 PRAgent uses a small team of models. Pick them in [`pragent/llm_provider.py`](pragent/llm_provider.py):
 
 ```python
-MASTER = ["groq:openai/gpt-oss-120b", "nvidia:nvidia/nemotron-3-ultra-550b-a55b", ...]   # lead model, failover order
-WORKERS = ["groq:openai/gpt-oss-20b", "nvidia:nvidia/nemotron-3-ultra-550b-a55b", ...]   # rule checkers, failover order
+MASTER = ["freeai:auto/coding:free", "freeai:auto/reasoning:free", "groq:openai/gpt-oss-120b", ...]  # lead model, failover order
+WORKERS = ["freeai:auto/coding:free", "freeai:auto/reasoning:free", "groq:openai/gpt-oss-20b", ...]  # rule checkers, failover order
 MAX_PARALLEL_WORKERS = 3   # worker models checking rules at the same time
 ```
 
-- Each entry is `provider:model-id`. The providers (`groq`, `nvidia`, `openrouter`, `sambanova`, `ollama`) are defined
-  in `PROVIDERS` in the same file: OpenAI-compatible base URL, the `.env` variable with the key, and
-  free-tier guard rails (`rpm`, `tpm`, `input_tokens_per_call`, and `limit_scope`, which says whether the
-  limit is per account or per model). Any other OpenAI-compatible provider can be added there.
+- Each entry is `provider:model-id`. The providers (`freeai`, `groq`, `nvidia`, `openrouter`, `sambanova`, `ollama`)
+  are defined in `PROVIDERS` in the same file: OpenAI-compatible base URL, the `.env` variable with the key, and
+  free-tier guard rails (`rpm`, `tpm`, `input_tokens_per_call`, `limit_scope`, which says whether the
+  limit is per account or per model, `max_concurrent`, how many requests may run at once,
+  `first_token_seconds`, how long to wait for the first word, and `thinking_tokens`, extra output room for
+  models that reason before answering). Any other OpenAI-compatible provider can be added there.
 - **MASTER** (lead model) plans the review, double-checks the workers' findings and writes the verdict
   summary. Put your strongest model first.
 - **WORKERS** check the rules in parallel and write the change summary. Fast models are fine here.
@@ -135,11 +140,17 @@ are not usable.
 > The Groq and OpenRouter IDs could not be checked on the build network. Run **Find working models** once
 > on your machine.
 
-**Default order:** Groq comes first because it starts answering in about a second; its free tier (about
-8K tokens per minute) is tight for big PRs, so prompts sent to it are smaller. NVIDIA hosts large models
-for free but can be slow to start; OpenRouter `:free` models are rate-limited; SambaNova allows only 20
-requests a day per model. PRAgent paces each provider with its guard rails and waits out short rate
-limits automatically.
+**Default order:** FreeAI comes first: it has no per-minute or daily limit, and its `auto/coding:free` and
+`auto/reasoning:free` routes move to another free model by themselves when one is busy (if they all fail,
+PRAgent tries `cheaperinference/flint-v1.1`, then the next provider). Because FreeAI runs only 2 requests at
+a time per account, the third parallel worker uses the next provider that has a key. Groq starts answering
+in about a second; its free tier (about 8K tokens per minute) is tight for big PRs, so prompts sent to it are
+smaller. NVIDIA hosts large models for free but can be slow to start; OpenRouter `:free` models are
+rate-limited; SambaNova allows only 20 requests a day per model. PRAgent paces each provider with its guard
+rails and waits out short rate limits automatically.
+
+> If your `.env` already has `LLM_MASTER=` / `LLM_WORKERS=` lines with models in them (for example pasted
+> from *Find working models*), they replace these defaults: add the FreeAI entries to them or clear them.
 
 ## 4. Run
 
@@ -236,7 +247,13 @@ A review is a small team of agents working through five steps. Every step is rec
   When every model is busy, the pool waits for the first one to free up, up to 90 seconds in total;
 - streams every answer: a model that has not sent its first word within 45 seconds is treated as
   queued and skipped at once (instead of waiting the full timeout); once it has started, it gets up to
-  120 seconds in total. The whole review gets 10 minutes;
+  120 seconds in total (FreeAI: 90 seconds for the first word and 240 in total, because its free models
+  think before answering; see `first_token_seconds` / `request_seconds` in `PROVIDERS`). The whole review
+  gets 15 minutes;
+- for providers that run only a few requests at a time (FreeAI: 2 per account), queues the extra
+  requests and sends parallel workers to another provider with a free slot when there is one;
+- reads the error codes that routers such as FreeAI send inside an answer that already started
+  (*no_free_candidates*, *upstream_timeout* ...) and retries once before failing over;
 - moves on at once when a model is *not available for this account* (HTTP 404) or *blocked by your
   provider settings* (OpenRouter privacy) and skips that model for the next hour; a rejected key or
   exhausted quota skips the whole provider for an hour; two timeouts or bad answers in a row rest a model

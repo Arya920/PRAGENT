@@ -19,8 +19,8 @@ CATALOG: Dict[str, Tuple[str, str, List[str]]] = {
     "llm_rate_limited": ("AI models are busy",
                          "The free-tier rate limit was reached on every model that could take the request.",
                          ["Wait a minute, then press Run again.",
-                          "Add a key for another provider (Groq, NVIDIA, OpenRouter or SambaNova) so PRAgent can "
-                          "switch."]),
+                          "Add a key for another provider (FreeAI, Groq, NVIDIA, OpenRouter or SambaNova) so "
+                          "PRAgent can switch."]),
     "llm_quota": ("Free AI credits used up", "The provider says the account has no credit or quota left.",
                   ["Use another provider's key, or wait for the free quota to reset."]),
     "llm_auth": ("AI key rejected", "The provider rejected the API key.", [_KEYS]),
@@ -43,8 +43,8 @@ CATALOG: Dict[str, Tuple[str, str, List[str]]] = {
     "llm_unavailable": ("No AI model could answer", "Every configured model failed or is unavailable right now.",
                         [_MODELS, "Press Run again in a minute."]),
     "no_llm": ("AI is not set up", "No AI model has an API key, so only the owner's automatic checks ran.",
-               ["Add GROQ_API_KEY, NVIDIA_API_KEY, OPENROUTER_API_KEY or SAMBA_NOVA_API_KEY to .env and restart "
-                "PRAgent."]),
+               ["Add FREEAI_API_KEY, GROQ_API_KEY, NVIDIA_API_KEY, OPENROUTER_API_KEY or SAMBA_NOVA_API_KEY to .env "
+                "and restart PRAgent."]),
     "review_deadline": ("The review took too long", "The review hit its time limit before every rule was checked.",
                         ["Press Run again: finished checks are cached, so the next run is faster."]),
     "cancelled": ("Review cancelled", "You stopped this review.", ["Press Run review to start again."]),
