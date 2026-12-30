@@ -1,6 +1,6 @@
 // Repositories page: pick a GitHub repository (yours, an owner's, or by name) and manage the saved list.
 import { endpoints } from "../api.js";
-import { h, replace, badge, loading, emptyState, errorBox, alertBox, relTime, toast, extLink } from "../dom.js";
+import { h, replace, loading, emptyState, errorBox, alertBox, relTime, toast, extLink } from "../dom.js";
 
 const RULE_STATUS = {
   ok: ["Rules loaded", "ok"],
@@ -11,7 +11,7 @@ const RULE_STATUS = {
 export function renderRepos(view, ctx) {
   ctx.title("Repositories");
   const pickerBody = h("div", { class: "card-body" });
-  const savedBody = h("div", { class: "card-body tight" }, loading("Loading saved repositories…"));
+  const savedBody = h("div", {}, loading("Loading saved repositories…"));
   const tabs = [
     { id: "mine", label: "My GitHub repositories" },
     { id: "owner", label: "Browse a user or organization" },
@@ -47,19 +47,21 @@ export function renderRepos(view, ctx) {
     const needle = filterText.trim().toLowerCase();
     const rows = repos.filter((r) => !needle || r.full_name.toLowerCase().includes(needle) || (r.description || "").toLowerCase().includes(needle));
     if (!rows.length) return emptyState("No repositories match", needle ? "Try a different filter." : "This account has no repositories you can see.");
-    return h("div", { class: "table-wrap" }, h("table", {},
-      h("thead", {}, h("tr", {}, h("th", {}, "Repository"), h("th", {}, "Language"), h("th", {}, "Last push"), h("th", { class: "num" }, h("span", { class: "sr-only" }, "Actions")))),
-      h("tbody", {}, rows.map((r) => h("tr", {},
-        h("td", {},
-          h("div", {}, h("a", { class: "pr-title", href: `#/repo/${r.full_name}` }, r.full_name),
+    return h("ul", { class: "repo-list" }, rows.map((r) => {
+      const [owner, name] = r.full_name.split("/");
+      return h("li", { class: "repo-row" },
+        h("span", { class: "repo-mono", "aria-hidden": "true" }, (name || "?").slice(0, 1).toUpperCase()),
+        h("div", { class: "repo-main" },
+          h("div", { class: "repo-line" }, h("a", { class: "repo-link", href: `#/repo/${r.full_name}` }, h("span", { class: "owner" }, `${owner} / `), name),
             r.private ? h("span", { class: "label-chip" }, "private") : null,
             r.archived ? h("span", { class: "label-chip" }, "archived") : null),
-          r.description ? h("div", { class: "muted small" }, r.description) : null),
-        h("td", { class: "muted" }, r.language || "—"),
-        h("td", { class: "muted", title: r.updated_at || "" }, relTime(r.updated_at)),
-        h("td", { class: "num" }, r.saved
+          r.description ? h("div", { class: "repo-desc" }, r.description) : null),
+        h("div", { class: "repo-meta" }, r.language ? h("span", {}, r.language) : null,
+          h("span", { title: r.updated_at || "" }, `pushed ${relTime(r.updated_at)}`)),
+        r.saved
           ? h("a", { class: "btn secondary sm", href: `#/repo/${r.full_name}` }, "Open")
-          : h("button", { class: "btn sm", type: "button", onclick: (e) => addRepo(r.full_name, e.currentTarget) }, "Add"))))))); 
+          : h("button", { class: "btn sm", type: "button", onclick: (e) => addRepo(r.full_name, e.currentTarget) }, "Add"));
+    }));
   }
 
   async function listInto(target, owner) {
@@ -70,7 +72,7 @@ export function renderRepos(view, ctx) {
       const filter = h("input", { type: "search", placeholder: "Filter by name or description", "aria-label": "Filter repositories" });
       const tableBox = h("div", {}, repoTable(repos));
       filter.addEventListener("input", () => replace(tableBox, repoTable(repos, filter.value)));
-      replace(target, h("div", { class: "form-row" }, filter, h("span", { class: "help" }, `${repos.length} repositories`)), h("div", { class: "card" }, tableBox));
+      replace(target, h("div", { class: "form-row" }, filter, h("span", { class: "help" }, `${repos.length} repositories`)), h("div", { class: "list-box" }, tableBox));
     } catch (err) {
       if (!ctx.alive()) return;
       replace(target, errorBox(err, () => listInto(target, owner)));
@@ -111,46 +113,47 @@ export function renderRepos(view, ctx) {
       const { repos } = await endpoints.repos();
       if (!ctx.alive()) return;
       if (!repos.length) {
-        replace(savedBody, emptyState("No saved repositories yet", "Pick one above. PRAgent reads its RULES.yaml and lists its open pull requests."));
+        replace(savedBody, h("div", { class: "card" }, emptyState("No saved repositories yet", "Add one below. PRAgent reads its RULES.yaml and lists its open pull requests.")));
         return;
       }
-      replace(savedBody, h("div", { class: "table-wrap" }, h("table", {},
-        h("thead", {}, h("tr", {}, h("th", {}, "Repository"), h("th", {}, "Rules"), h("th", {}, "Default branch"), h("th", {}, "Added"), h("th", { class: "num" }, h("span", { class: "sr-only" }, "Actions")))),
-        h("tbody", {}, repos.map((r) => {
-          const [label, kind] = RULE_STATUS[r.status] || ["Unknown", ""];
-          return h("tr", {},
-            h("td", {}, h("a", { class: "pr-title", href: `#/repo/${r.full_name}` }, r.full_name),
-              r.description ? h("div", { class: "muted small" }, r.description) : null),
-            h("td", {}, badge(r.status === "ok" ? `${label} (${r.rules_count})` : label, kind, r.status_message),
-              r.status !== "ok" ? h("div", { class: "muted small" }, r.status_message) : null),
-            h("td", {}, r.default_branch ? h("span", { class: "branch" }, r.default_branch) : "—"),
-            h("td", { class: "muted", title: r.added_at }, relTime(r.added_at)),
-            h("td", { class: "num" },
-              h("a", { class: "btn sm", href: `#/repo/${r.full_name}` }, "Open PRs"), " ",
-              h("button", { class: "btn danger sm", type: "button", onclick: async (e) => {
-                if (!confirm(`Remove ${r.full_name} from PRAgent? Stored reviews are kept.`)) return;
-                e.currentTarget.disabled = true;
-                try { await endpoints.removeRepo(r.full_name); toast("Removed"); } catch (err) { toast(err.message); }
-                ctx.refreshSidebar();
-                if (ctx.alive()) drawSaved();
-              } }, "Remove")));
-        })))));
+      replace(savedBody, h("ul", { class: "saved-grid" }, repos.map((r) => {
+        const [label, kind] = RULE_STATUS[r.status] || ["Unknown", "gray"];
+        const [owner, name] = r.full_name.split("/");
+        return h("li", { class: `saved-card ${kind}` },
+          h("a", { class: "saved-link", href: `#/repo/${r.full_name}` },
+            h("span", { class: "saved-owner" }, owner), h("span", { class: "saved-name" }, name)),
+          r.description ? h("p", { class: "saved-desc" }, r.description) : null,
+          h("div", { class: "saved-meta" },
+            h("span", { class: `state-chip ${kind}`, title: r.status_message }, r.status === "ok" ? `${r.rules_count} rules` : label),
+            r.default_branch ? h("span", { class: "branch" }, r.default_branch) : null,
+            h("span", { class: "muted small", title: r.added_at }, `added ${relTime(r.added_at)}`)),
+          r.status !== "ok" && r.status_message ? h("p", { class: "saved-note" }, r.status_message) : null,
+          h("div", { class: "saved-actions" },
+            h("a", { class: "btn sm", href: `#/repo/${r.full_name}` }, "Open pull requests"),
+            h("button", { class: "btn ghost sm danger-text", type: "button", onclick: async (e) => {
+              if (!confirm(`Remove ${r.full_name} from PRAgent? Stored reviews are kept.`)) return;
+              e.currentTarget.disabled = true;
+              try { await endpoints.removeRepo(r.full_name); toast("Removed"); } catch (err) { toast(err.message); }
+              ctx.refreshSidebar();
+              if (ctx.alive()) drawSaved();
+            } }, "Remove")));
+      })));
     } catch (err) {
       if (ctx.alive()) replace(savedBody, errorBox(err, drawSaved));
     }
   }
 
   replace(view, h("div", { class: "view-narrow" },
-    h("div", { class: "page-head" }, h("div", {},
+    h("div", { class: "page-head" }, h("div", { class: "ph-main" },
       h("h1", {}, "Repositories"),
       h("p", { class: "sub" }, "Choose a GitHub repository to see its open pull requests explained in plain English, and whether each one follows the repository's RULES.yaml. Nothing is ever posted to GitHub."))),
-    h("section", { class: "card", "aria-labelledby": "pick-title" },
-      h("div", { class: "card-head" }, h("h2", { id: "pick-title" }, "Choose a repository"), tabBar),
-      pickerBody),
-    h("section", { class: "card", "aria-labelledby": "saved-title" },
-      h("div", { class: "card-head" }, h("h2", { id: "saved-title" }, "Saved repositories"),
-        h("span", { class: "hint" }, "Repositories you review regularly")),
+    h("section", { class: "sec", "aria-labelledby": "saved-title" },
+      h("header", { class: "sec-head" }, h("span", { class: "sec-num", "aria-hidden": "true" }, "01"), h("h2", { id: "saved-title" }, "Your repositories"),
+        h("span", { class: "sec-extra muted small" }, "The ones you review regularly")),
       savedBody),
+    h("section", { class: "sec", "aria-labelledby": "pick-title" },
+      h("header", { class: "sec-head" }, h("span", { class: "sec-num", "aria-hidden": "true" }, "02"), h("h2", { id: "pick-title" }, "Add a repository")),
+      h("div", { class: "card" }, h("div", { class: "card-head" }, tabBar), pickerBody)),
     h("p", { class: "help mt" }, "Tip: PR summaries work on any repository. Rule checks need a RULES.yaml on the default branch; see ",
       extLink("https://github.com/Arya920/ticketdesk/blob/main/RULES.yaml", "an example"), ".")));
   drawTabs();

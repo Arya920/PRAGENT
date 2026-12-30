@@ -112,7 +112,11 @@ def test_overview_pulls_and_pull_detail(client):
     modes = {r["id"]: r["mode"] for r in overview["rules"]}
     assert modes["OBS-001"] == "AI + automatic check" and modes["SEC-003"] == "AI"
     assert overview["brief"]["pending"] is True
-    assert client.get(f"{BASE}/brief").json["source"] == "llm"
+    brief = client.get(f"{BASE}/brief").json
+    assert brief["source"] == "llm"
+    assert brief["about"] == "TicketDesk is a small Flask API with a Streamlit UI for support tickets."
+    assert brief["areas"][1] == {"path": "backend/repository.py", "what": "SQLite access"}
+    assert len(brief["areas"]) == 4 and "#" not in overview["brief"]["about"]
     assert client.get(f"{BASE}/branches").json["branches"]
     pulls = client.get(f"{BASE}/pulls").json["pulls"]
     assert {p["number"]: p["review_status"] for p in pulls} == {1: "not_reviewed", 2: "not_reviewed"}

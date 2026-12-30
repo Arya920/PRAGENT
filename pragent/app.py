@@ -14,7 +14,7 @@ from flask import Flask, g, jsonify, request, send_from_directory, session
 from werkzeug.exceptions import HTTPException
 
 from . import __version__
-from .brief import build_brief, fallback_brief
+from .brief import brief_sections, build_brief, fallback_brief, readme_about
 from .config import ROOT, Settings, enable_system_certificates, load_settings
 from .github_client import GitHubClient, GitHubError, validate_full_name
 from .errors import describe
@@ -548,7 +548,8 @@ def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClien
             brief = cached
         else:
             brief = {"text": fallback_brief(readme or "", []), "source": "readme_excerpt",
-                     "pending": worker_client is not None}
+                     "pending": worker_client is not None,
+                     "about": readme_about(readme, info["description"]), "areas": []}
         return jsonify({
             "full_name": name, "description": info["description"], "html_url": info["html_url"],
             "private": info["private"], "language": info["language"], "default_branch": branch,
@@ -579,6 +580,8 @@ def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClien
             text, source, _ = build_brief(None, name, readme, tree)
             note = f"AI brief unavailable: {describe(exc.code)['title'].lower()}."
         payload = {"text": text, "source": source, "pending": False, "note": note}
+        sections = brief_sections(text) if source == "llm" else {"about": "", "areas": []}
+        payload.update(sections, about=sections["about"] or readme_about(readme, info["description"]))
         if source == "llm":
             with brief_lock:
                 briefs[key] = payload

@@ -38,7 +38,8 @@ def build_brief(llm: Optional[LLMClient], repo: str, readme: Optional[str],
     user = (
         f"Repository: {repo}\n\n"
         "Write a brief of at most 350 words with these headings:\n"
-        "Purpose (1-2 sentences); Main folders and files (bullets: path - what it is for); "
+        "Purpose (2-3 plain-English sentences a non-technical manager understands: what the project is, who it "
+        "is for and what it does; no jargon, no file names); Main folders and files (bullets: path - what it is for); "
         "Conventions (bullets: naming, helpers, patterns the code must follow); "
         "Important helpers (bullets: exact names of functions/decorators/classes mentioned).\n"
         "Plain text with simple '-' bullets. No preamble.\n\n"
@@ -64,3 +65,79 @@ def fallback_brief(readme: str, tree: List[Dict]) -> str:
     if files:
         parts.append("Files: " + ", ".join(files))
     return "\n\n".join(parts)
+
+
+# ---------------------------------------------------------------- display text for the repository page
+_HEADING = re.compile(r"^(purpose|main folders(?: and files)?|conventions|important helpers)\b\s*(?:\([^)]*\))?\s*:?\s*(.*)$",
+                      re.I)
+_AREA = re.compile(r"^`?([\w./*-]+/?)`?\s*(?:[-–—:]\s+)(.+)$")
+_MD_LINK = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
+_MD_MARKS = re.compile(r"(\*\*|__|`|~~|(?<!\w)[*_](?=\S)|(?<=\S)[*_](?!\w))")
+
+
+def plain(text: str) -> str:
+    """Markdown and HTML noise removed, whitespace collapsed."""
+    text = _MD_LINK.sub(r"\1", text or "")
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = _MD_MARKS.sub("", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _sentences(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    end = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
+    return cut[: end + 1] if end > limit // 3 else cut.rsplit(" ", 1)[0] + "…"
+
+
+def brief_sections(brief: str) -> Dict[str, object]:
+    """The AI brief split for display: `about` (the plain-English purpose) and `areas` (main folders/files)."""
+    sections: Dict[str, List[str]] = {}
+    current = ""
+    for raw in (brief or "").splitlines():
+        line = raw.strip().lstrip("#").strip()
+        bare = line.strip("*_ ").replace("**", "").replace("__", "")
+        match = _HEADING.match(bare)
+        if match:
+            current = match.group(1).lower().split()[0]
+            if match.group(2).strip():
+                sections.setdefault(current, []).append(match.group(2).strip())
+            continue
+        if line:
+            sections.setdefault(current, []).append(line)
+    about = " ".join(plain(x.lstrip("-•* ")) for x in sections.get("purpose", []))
+    if not about:
+        loose = [plain(x) for x in sections.get("", []) if not x.startswith(("-", "*", "•"))]
+        about = " ".join(x for x in loose if x)
+    areas = []
+    for line in sections.get("main", []):
+        bare = re.sub(r"\*\*|__|`", "", line.lstrip("-•* "))
+        match = _AREA.match(bare.strip())
+        if match and len(areas) < 8:
+            areas.append({"path": match.group(1), "what": _sentences(plain(match.group(2)), 140)})
+    return {"about": _sentences(about, 600), "areas": areas}
+
+
+def readme_about(readme: Optional[str], description: Optional[str] = "") -> str:
+    """A short plain paragraph from the README (no headings, badges, code or lists) for when there is no AI."""
+    block: List[str] = []
+    in_code = False
+    for raw in (readme or "").splitlines():
+        line = raw.strip()
+        if line.startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code:
+            continue
+        noise = not line or line.startswith(("#", "!", "<", "|", ">", "-", "*", "+", "[!")) or re.match(r"^\d+\.", line)
+        if noise:
+            if block and len(plain(" ".join(block))) >= 40:
+                break
+            block = []
+            continue
+        block.append(line)
+    text = plain(" ".join(block))
+    if len(text) < 40:
+        text = plain(description or "") or text
+    return _sentences(text, 420)
