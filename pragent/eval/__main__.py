@@ -2,16 +2,19 @@
 
 --offline replays recorded GitHub responses with a scripted LLM and the spec's RULES.yaml variant. It checks the
 pipeline, gate and scoring end to end without network or API keys; it does not measure a real model.
-Without --offline the configured GitHub token and LLM (pragent/llm_provider.py + .env) are used live.
+Without --offline the models in pragent/llm_provider.py are used live, with keys from the developer's environment
+(FREEAI_API_KEY, GROQ_API_KEY, ... see `dev_env` in llm_provider.py) and GITHUB_TOKEN. This is a developer tool:
+the web app never reads credentials from the environment.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
-from ..config import enable_system_certificates, load_settings
+from ..config import dev_env_keys, enable_system_certificates, load_settings
 from ..github_client import GitHubClient
 from ..llm import build_pools
 from ..pipeline import Deps
@@ -45,12 +48,14 @@ def main(argv=None) -> int:
         header = "Offline evaluation (recorded GitHub data, scripted LLM, spec RULES.yaml with check hints)"
     else:
         enable_system_certificates()
-        pools = build_pools(settings, cache=store)
+        pools = build_pools(settings, cache=store, keys=dev_env_keys(settings))
         if pools.master is None:
-            missing = " or ".join(settings.missing_keys()) or "models in pragent/llm_provider.py"
-            print(f"No AI model is ready (add {missing} to .env). Set it, or run with --offline.", file=sys.stderr)
+            wanted = sorted({str((settings.providers.get(s.provider) or {}).get("dev_env") or s.provider)
+                             for s in settings.master_models + settings.worker_models if s.needs_key})
+            print(f"No AI model is ready: set {' or '.join(wanted) or 'a provider key'} in your environment, or run "
+                  "with --offline.", file=sys.stderr)
             return 2
-        gh = GitHubClient(token=settings.github_token)
+        gh = GitHubClient(token=os.environ.get("GITHUB_TOKEN", "").strip() or None)
 
         def factory(case):
             return Deps(gh, pools.master, store, settings, workers=pools.workers)

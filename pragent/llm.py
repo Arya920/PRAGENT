@@ -10,6 +10,7 @@ import bisect
 import copy
 import hashlib
 import json
+import logging
 import re
 import threading
 import time
@@ -17,11 +18,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from email.utils import parsedate_to_datetime
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 import requests
 
+log = logging.getLogger("pragent.llm")
 Messages = List[Dict[str, str]]
 _THINK_RE = re.compile(r"<think>.*?</think>", re.S | re.I)
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.S | re.I)
@@ -735,11 +737,13 @@ class Health:
     STRIKE_COOLDOWN = 90.0
     DISABLE_SECONDS = 3600.0
 
-    def __init__(self, clock: Callable[[], float] = time.time):
+    def __init__(self, clock: Callable[[], float] = time.time,
+                 on_auth_failure: Optional[Callable[[str, str], None]] = None):
         self._clock = clock
         self._lock = threading.Lock()
         self._models: Dict[str, _State] = {}
         self._providers: Dict[str, _State] = {}
+        self._on_auth_failure = on_auth_failure   # (provider, message): the provider rejected the user's key
 
     def _m(self, label: str) -> _State:
         return self._models.setdefault(label, _State())
@@ -805,6 +809,11 @@ class Health:
                 if state.strikes >= 2:
                     state.strikes = 0
                     state.cool_until = max(state.cool_until, now + self.STRIKE_COOLDOWN)
+        if err.code == "llm_auth" and self._on_auth_failure is not None:
+            try:
+                self._on_auth_failure(client.provider, err.message)
+            except Exception:  # bookkeeping must never break a review
+                log.exception("Recording a rejected %s key failed", client.provider)
 
     def describe(self, client: LLMClient) -> Dict[str, Any]:
         status, wait, reason = self.check(client)
@@ -1072,17 +1081,23 @@ def make_client(spec, settings, cache: Any = None, gates: Optional[Dict[str, Rat
                                   first_token_timeout=getattr(settings, "llm_first_token_seconds", 45.0))
 
 
-def build_pools(settings, cache: Any = None, health: Optional[Health] = None) -> Pools:
-    """Master and worker pools from the configured model lists. Models without a key are left out; when one
-    list has no usable model the other list stands in for it."""
+def build_pools(settings, cache: Any = None, health: Optional[Health] = None,
+                keys: Optional[Mapping[str, str]] = None) -> Pools:
+    """Master and worker pools from the configured model lists, using one user's `keys` (provider -> key; when
+    None the specs' own keys are used). Models without a key are left out; when one list has no usable model the
+    other list stands in for it."""
     health = health or Health()
     gates: Dict[str, RateGate] = {}
     clients: Dict[str, LLMClient] = {}
-    for spec in list(settings.master_models) + list(settings.worker_models):
+    if keys is None:
+        master_specs, worker_specs = list(settings.master_models), list(settings.worker_models)
+    else:
+        master_specs, worker_specs = settings.lineup(keys)
+    for spec in master_specs + worker_specs:
         if spec.ready and spec.label not in clients:
             clients[spec.label] = make_client(spec, settings, cache, gates)
-    master = [clients[s.label] for s in settings.master_models if s.label in clients]
-    workers = [clients[s.label] for s in settings.worker_models if s.label in clients]
+    master = [clients[s.label] for s in master_specs if s.label in clients]
+    workers = [clients[s.label] for s in worker_specs if s.label in clients]
     master, workers = master or workers, workers or master
     kw = dict(wait_cap=settings.llm_wait_cap_seconds, pool_wait_cap=settings.pool_wait_cap_seconds,
               timeout=settings.llm_timeout_seconds)

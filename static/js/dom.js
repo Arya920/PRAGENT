@@ -57,6 +57,12 @@ export function extLink(url, text, cls) {
   return h("a", { href: safe, target: "_blank", rel: "noopener noreferrer", class: cls }, text);
 }
 
+// Links from the server's own configuration (provider sign-up pages): https only.
+export function httpsLink(url, text, cls) {
+  if (typeof url !== "string" || !/^https:\/\/[^\s"'<>]+$/.test(url)) return null;
+  return h("a", { href: url, target: "_blank", rel: "noopener noreferrer", class: cls }, text);
+}
+
 export function badge(text, kind = "", title) {
   return h("span", { class: `badge ${kind}`.trim(), title }, text);
 }
@@ -153,17 +159,42 @@ export function avatar(user, size = "") {
   return img;
 }
 
+// Two explicit choices for a secret ("save it encrypted" / "this session only"); neither is selected until the
+// user picks one, so saving is always a deliberate choice. value() is true, false, or null (not chosen yet).
+export function storageChoice(name, { saveLabel, saveHelp, sessionLabel, sessionHelp, saveDisabled, disabledNote, legend = "Should PRAgent remember it?", compact = false }) {
+  const option = (value, label, help, disabled) => {
+    const input = h("input", { type: "radio", name, value, disabled: !!disabled });
+    return h("label", { class: `choice${disabled ? " disabled" : ""}` }, input,
+      h("span", { class: "choice-text" }, h("span", { class: "choice-label" }, label), help ? h("span", { class: "choice-help" }, help) : null));
+  };
+  const el = h("fieldset", { class: `choices${compact ? " compact" : ""}` },
+    h("legend", {}, legend),
+    option("save", saveLabel, saveDisabled ? disabledNote : saveHelp, saveDisabled),
+    option("session", sessionLabel, sessionHelp, false));
+  return {
+    el,
+    value() {
+      const picked = el.querySelector("input:checked");
+      return picked ? picked.value === "save" : null;
+    },
+    focus() { el.querySelector("input:not([disabled])")?.focus(); },
+  };
+}
+
 let dialogSeq = 0;
 // Modal dialog (native <dialog>: focus trap, Escape to close). Closes on backdrop click or navigation;
 // onDismiss runs only when the user closed it (button, backdrop, Escape), not when navigation did.
-export function openDialog(title, kind, body, { buttonText = "Got it", onDismiss } = {}) {
+// `actions`: [{ text, cls, onClick }] replaces the single button; an action closes the dialog after onClick
+// unless onClick returns false. `icon` replaces the "!" mark.
+export function openDialog(title, kind, body, { buttonText = "Got it", onDismiss, actions, icon = "!", wide = false } = {}) {
   const id = `dialog-title-${++dialogSeq}`;
   let byNavigation = false;
-  const ok = h("button", { class: "btn", type: "button", onclick: () => dlg.close() }, buttonText);
-  const dlg = h("dialog", { class: `modal ${kind}`, "aria-labelledby": id },
-    h("div", { class: "modal-head" }, h("span", { class: "modal-icon", "aria-hidden": "true" }, "!"), h("h2", { id }, title)),
+  const buttons = (actions || [{ text: buttonText }]).map((a) => h("button", { class: `btn ${a.cls || ""}`.trim(), type: "button",
+    onclick: async () => { if (a.onClick && (await a.onClick(dlg)) === false) return; if (dlg.open) dlg.close(); } }, a.text));
+  const dlg = h("dialog", { class: `modal ${kind}${wide ? " wide" : ""}`, "aria-labelledby": id },
+    h("div", { class: "modal-head" }, h("span", { class: "modal-icon", "aria-hidden": "true" }, icon), h("h2", { id }, title)),
     h("div", { class: "modal-body" }, body),
-    h("div", { class: "modal-actions" }, ok));
+    h("div", { class: "modal-actions" }, buttons));
   const onHash = () => { byNavigation = true; dlg.close(); };
   dlg.addEventListener("click", (e) => { if (e.target === dlg) dlg.close(); });
   // Chromium can ignore Esc on a modal opened after an async load (close-watcher rules), so handle it here.
@@ -176,6 +207,6 @@ export function openDialog(title, kind, body, { buttonText = "Got it", onDismiss
   window.addEventListener("hashchange", onHash);
   document.body.append(dlg);
   dlg.showModal();
-  ok.focus();
+  (buttons.find((b) => !b.classList.contains("ghost")) || buttons[0]).focus();
   return dlg;
 }

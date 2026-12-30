@@ -1,20 +1,31 @@
-"""Protects saved GitHub tokens at rest.
+"""Encrypts saved credentials (GitHub tokens, AI provider keys) at rest.
 
-A token must be usable again later (to call GitHub), so it cannot only be hashed. It is encrypted instead:
-- Windows: DPAPI (CryptProtectData). Only the same Windows user on the same machine can decrypt it.
-- Elsewhere: Fernet (AES + HMAC) from the `cryptography` package, with a key file readable only by the owner.
-A SHA-256 fingerprint of the token is stored alongside, so profiles can be matched without decrypting.
+A credential must be usable again later, so it is encrypted, not hashed:
+- Fernet (AES-128-CBC + HMAC-SHA256, from the `cryptography` package) with ONE key per installation. The key is
+  never part of the code or the Docker image. It comes from PRAGENT_MASTER_KEY / PRAGENT_MASTER_KEY_FILE (e.g. a
+  Docker secret), or from the key file `pragent.key` in the key directory, created on first start with owner-only
+  permissions. The key directory is kept apart from the database (separate folder; separate Docker volume).
+- Every secret is sealed together with its owner and purpose ("profile:3:github"): a blob copied into another
+  user's row does not decrypt there.
+- Tokens saved by older versions (Windows DPAPI, or a key file next to the database) are not carried over: they
+  are wiped at upgrade (see app.py) and their users sign in with their token once more.
+A SHA-256 fingerprint is stored next to each secret so equality can be checked without decrypting.
 """
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import logging
 import os
 import sys
 from pathlib import Path
 from typing import Optional
 
-_ENTROPY = b"PRAgent profile token v1"
+log = logging.getLogger("pragent.vault")
+KEY_FILE_NAME = "pragent.key"
+_LEGACY_KEY_FILE = ".pragent_key"            # old versions kept their key next to the database
+_MAGIC = b"pragent-v2\x00"
 
 
 class VaultError(Exception):
@@ -25,104 +36,125 @@ def fingerprint(secret: str) -> str:
     return hashlib.sha256(secret.encode("utf-8")).hexdigest()
 
 
-class _Dpapi:
-    name = "Windows DPAPI"
-
-    def __init__(self) -> None:
-        import ctypes
-        from ctypes import wintypes
-
-        class Blob(ctypes.Structure):
-            _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
-
-        self._ctypes = ctypes
-        self._Blob = Blob
-        crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        args = [ctypes.POINTER(Blob), wintypes.LPCWSTR, ctypes.POINTER(Blob), ctypes.c_void_p, ctypes.c_void_p,
-                wintypes.DWORD, ctypes.POINTER(Blob)]
-        self._protect = crypt32.CryptProtectData
-        self._protect.argtypes = args
-        self._protect.restype = wintypes.BOOL
-        self._unprotect = crypt32.CryptUnprotectData
-        self._unprotect.argtypes = [ctypes.POINTER(Blob), ctypes.POINTER(wintypes.LPWSTR)] + args[2:]
-        self._unprotect.restype = wintypes.BOOL
-        self._free = kernel32.LocalFree
-        self._free.argtypes = [ctypes.c_void_p]
-        self._free.restype = ctypes.c_void_p
-
-    def _blob(self, data: bytes):
-        ctypes = self._ctypes
-        buf = ctypes.create_string_buffer(data, len(data))
-        return self._Blob(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char))), buf
-
-    def _call(self, fn, data: bytes, *middle) -> bytes:
-        ctypes = self._ctypes
-        blob_in, _keep_in = self._blob(data)
-        entropy, _keep_entropy = self._blob(_ENTROPY)
-        out = self._Blob()
-        if not fn(ctypes.byref(blob_in), *middle, ctypes.byref(entropy), None, None, 0x1, ctypes.byref(out)):
-            raise VaultError(f"DPAPI failed (Windows error {ctypes.get_last_error()}).")
-        try:
-            return ctypes.string_at(out.pbData, out.cbData)
-        finally:
-            self._free(ctypes.cast(out.pbData, ctypes.c_void_p))
-
-    def encrypt(self, data: bytes) -> bytes:
-        return self._call(self._protect, data, "PRAgent GitHub token")
-
-    def decrypt(self, data: bytes) -> bytes:
-        return self._call(self._unprotect, data, None)
+def default_key_dir() -> Path:
+    """Per-user folder outside the project and data folders."""
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+        return base / "PRAgent" / "keys"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "PRAgent" / "keys"
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "pragent" / "keys"
 
 
-class _Fernet:
-    name = "Fernet key file"
+def _fernet_class():
+    try:
+        from cryptography.fernet import Fernet, InvalidToken
+    except ImportError as exc:
+        raise VaultError("Saving credentials needs the 'cryptography' package: pip install -r requirements.txt") \
+            from exc
+    return Fernet, InvalidToken
 
-    def __init__(self, key_file: Path) -> None:
-        try:
-            from cryptography.fernet import Fernet
-        except ImportError as exc:  # pragma: no cover - only on non-Windows without the package
-            raise VaultError("Saving tokens needs the 'cryptography' package on this platform: "
-                             "pip install cryptography") from exc
-        key_file = Path(key_file)
-        if key_file.exists():
-            key = key_file.read_bytes().strip()
-        else:
-            key_file.parent.mkdir(parents=True, exist_ok=True)
-            key = Fernet.generate_key()
-            fd = os.open(str(key_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(key)
-        self._fernet = Fernet(key)
 
-    def encrypt(self, data: bytes) -> bytes:
-        return self._fernet.encrypt(data)
-
-    def decrypt(self, data: bytes) -> bytes:
-        from cryptography.fernet import InvalidToken
-
-        try:
-            return self._fernet.decrypt(data)
-        except InvalidToken as exc:
-            raise VaultError("The saved token could not be decrypted with this machine's key.") from exc
+def _write_new_key(path: Path, key: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(str(path.parent), 0o700)
+    except OSError:
+        pass
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(key)
 
 
 class Vault:
-    def __init__(self, key_dir: Path, backend: Optional[str] = None):
-        backend = backend or ("dpapi" if sys.platform == "win32" else "fernet")
-        self._impl = _Dpapi() if backend == "dpapi" else _Fernet(Path(key_dir) / ".pragent_key")
+    """`available` is False (with `problem` saying why) when no key can be loaded or created; the app then keeps
+    working, but credentials can only be used for the current session."""
+
+    def __init__(self, key_dir: Optional[Path] = None, *, master_key: Optional[str] = None,
+                 master_key_file: Optional[Path] = None, legacy_dir: Optional[Path] = None):
+        self.key_dir = Path(key_dir) if key_dir else default_key_dir()
+        self.legacy_dir = Path(legacy_dir) if legacy_dir else None
+        self.available = False
+        self.problem = ""
+        self.source = ""
+        self.created = False          # True when this start generated a new key
+        self._fernet = None
+        self._invalid_token: type = Exception
+        try:
+            self._load(master_key, master_key_file)
+            self.available = True
+        except VaultError as exc:
+            self.problem = str(exc)
+            log.error("Credential encryption is unavailable: %s Credentials can only be used for the current "
+                      "session until this is fixed.", exc)
+
+    def _load(self, master_key: Optional[str], master_key_file: Optional[Path]) -> None:
+        Fernet, InvalidToken = _fernet_class()
+        self._invalid_token = InvalidToken
+        if master_key:
+            raw, self.source = master_key.strip().encode("ascii", "ignore"), "PRAGENT_MASTER_KEY"
+        elif master_key_file:
+            try:
+                raw, self.source = Path(master_key_file).read_bytes().strip(), "PRAGENT_MASTER_KEY_FILE"
+            except OSError as exc:
+                raise VaultError(f"Cannot read the key file named by PRAGENT_MASTER_KEY_FILE ({type(exc).__name__}).")
+        else:
+            path = self.key_dir / KEY_FILE_NAME
+            self.source = "key file"
+            try:
+                if path.exists():
+                    raw = path.read_bytes().strip()
+                else:
+                    raw = Fernet.generate_key()
+                    _write_new_key(path, raw)
+                    self.created = True
+                    log.info("Created a new encryption key for this installation in %s", self.key_dir)
+            except OSError as exc:
+                raise VaultError(f"Cannot read or create the encryption key in {self.key_dir} "
+                                 f"({type(exc).__name__}). Check that the folder is writable, or set "
+                                 "PRAGENT_KEY_DIR.")
+        try:
+            if len(base64.urlsafe_b64decode(raw)) != 32:
+                raise ValueError
+            self._fernet = Fernet(raw)
+        except (ValueError, TypeError):
+            raise VaultError(f"The encryption key from the {self.source} is not a valid key (expected 32 url-safe "
+                             "base64-encoded bytes, as made by Fernet.generate_key()).")
 
     @property
     def name(self) -> str:
-        return self._impl.name
+        return f"AES encryption, key from the {self.source}" if self.available else "unavailable"
 
-    def encrypt(self, secret: str) -> bytes:
-        return self._impl.encrypt(secret.encode("utf-8"))
+    def encrypt(self, secret: str, context: str) -> bytes:
+        if self._fernet is None:
+            raise VaultError(self.problem or "Credential encryption is unavailable.")
+        return self._fernet.encrypt(_MAGIC + context.encode("utf-8") + b"\x00" + secret.encode("utf-8"))
 
-    def decrypt(self, blob: bytes) -> str:
+    def decrypt(self, blob: bytes, context: str) -> str:
+        if self._fernet is None:
+            raise VaultError(self.problem or "Credential encryption is unavailable.")
         try:
-            return self._impl.decrypt(bytes(blob)).decode("utf-8")
-        except VaultError:
-            raise
+            data = self._fernet.decrypt(bytes(blob))
+        except self._invalid_token as exc:
+            raise VaultError("A saved credential could not be decrypted with this installation's key (the key was "
+                             "replaced, or the data was copied from another installation).") from exc
         except Exception as exc:
-            raise VaultError(f"The saved token could not be decrypted ({type(exc).__name__}).") from exc
+            raise VaultError(f"A saved credential could not be decrypted ({type(exc).__name__}).") from exc
+        if not data.startswith(_MAGIC):
+            raise VaultError("A saved credential has an unknown format.")
+        owner, sep, secret = data[len(_MAGIC):].partition(b"\x00")
+        if not sep or owner.decode("utf-8", "replace") != context:
+            raise VaultError("A saved credential does not belong to this account.")
+        return secret.decode("utf-8")
+
+    def retire_legacy_key(self) -> None:
+        """Delete the key file older versions kept next to the database (nothing uses it any more)."""
+        if self.legacy_dir is None:
+            return
+        path = self.legacy_dir / _LEGACY_KEY_FILE
+        try:
+            if path.exists():
+                path.unlink()
+                log.info("Removed the old encryption key file next to the database (no longer needed).")
+        except OSError:
+            log.warning("Could not remove the old key file %s; it is no longer needed and can be deleted.", path)

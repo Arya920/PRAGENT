@@ -13,9 +13,10 @@ from tests.fixtures.ticketdesk import SPEC_RULES_YAML
 
 
 def make_settings(tmp_path=None, **overrides) -> Settings:
-    values = dict(github_token=None, master_models=[], worker_models=[])
+    values = dict(master_models=[], worker_models=[])
     if tmp_path is not None:
         values["db_path"] = tmp_path / "pragent.db"
+        values["key_dir"] = tmp_path / "keys"      # never the real per-user key folder
     values.update(overrides)
     return Settings(**values)
 

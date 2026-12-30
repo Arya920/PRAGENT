@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Tuple
 
-_KEYS = "Add or fix the key in .env on this computer and restart PRAgent."
+_KEYS = "Open AI models in the sidebar and update or replace the key marked \"Needs attention\"."
 _MODELS = ("Open AI models in the sidebar and press Test all models (or Find working models) to see which models "
            "work on your account.")
 
@@ -42,9 +42,12 @@ CATALOG: Dict[str, Tuple[str, str, List[str]]] = {
                         [_MODELS]),
     "llm_unavailable": ("No AI model could answer", "Every configured model failed or is unavailable right now.",
                         [_MODELS, "Press Run again in a minute."]),
-    "no_llm": ("AI is not set up", "No AI model has an API key, so only the owner's automatic checks ran.",
-               ["Add FREEAI_API_KEY, GROQ_API_KEY, NVIDIA_API_KEY, OPENROUTER_API_KEY or SAMBA_NOVA_API_KEY to .env "
-                "and restart PRAgent."]),
+    "no_llm": ("AI is not set up", "You have not added an AI provider key, so only the owner's automatic checks "
+               "ran.", ["Open AI models in the sidebar and add a key (one FreeAI key covers every AI feature)."]),
+    "ai_not_configured": ("AI features are not configured",
+                          "AI reviews need at least one AI provider key from you.",
+                          ["Open AI models in the sidebar, add a key (FreeAI is recommended and free), validate it "
+                           "and save it."]),
     "review_deadline": ("The review took too long", "The review hit its time limit before every rule was checked.",
                         ["Press Run again: finished checks are cached, so the next run is faster."]),
     "cancelled": ("Review cancelled", "You stopped this review.", ["Press Run review to start again."]),
@@ -56,9 +59,10 @@ CATALOG: Dict[str, Tuple[str, str, List[str]]] = {
                         "GitHub sent no diff for some files (binary or very large), so rules covering them were "
                         "not checked.", ["Look at those files on GitHub yourself."]),
     "github_token_missing": ("GitHub sign-in needed", "No GitHub token is available for this request.",
-                             ["Sign in again from the account menu."]),
-    "github_unauthorized": ("GitHub token rejected", "GitHub did not accept the token.",
-                            ["Sign in again with a valid token (account menu > Switch profile)."]),
+                             ["Sign in again with your GitHub token."]),
+    "github_unauthorized": ("GitHub token rejected", "GitHub no longer accepts your token (it was revoked or it "
+                            "expired).", ["Sign in again with a new token. Create one at github.com > Settings > "
+                                          "Developer settings > Personal access tokens."]),
     "github_forbidden": ("No access on GitHub", "The token cannot read this repository or pull request.",
                          ["Use a token with read access to the repository."]),
     "github_not_found": ("Not found on GitHub", "The repository or pull request no longer exists, or is private.",
@@ -75,6 +79,26 @@ CATALOG: Dict[str, Tuple[str, str, List[str]]] = {
     "github_no_merge_base": ("Branches have no common history", "GitHub could not compare the PR branches.",
                              ["Check that the PR's base branch still exists."]),
     "github_error": ("GitHub error", "GitHub returned an unexpected error.", ["Try again in a moment."]),
+    "login_required": ("Please sign in", "Your session has ended.", ["Sign in again to continue."]),
+    "session_expired": ("Your session expired", "You were inactive for a while, so the credentials you used for "
+                        "this session only were forgotten.", ["Sign in again with your GitHub token."]),
+    "token_required": ("GitHub token needed", "This profile does not keep its GitHub token, so enter it again.",
+                       ["Paste your GitHub token to continue."]),
+    "not_remembered": ("Profile not remembered on this browser", "Continue-as is only offered on a browser that "
+                       "signed in before.", ["Sign in with your GitHub token."]),
+    "consent_required": ("Choose how to use your token", "Say whether PRAgent may save your token or use it for "
+                         "this session only.", ["Pick one of the two options and continue."]),
+    "authorization_required": ("Authorization needed", "PRAgent only uses an AI key after you authorize it.",
+                               ["Tick the authorization box on the key card, then save."]),
+    "key_invalid": ("AI key rejected", "The provider says this key is not valid.",
+                    ["Copy the key again from the provider's website (no spaces), or create a new key."]),
+    "vault_unavailable": ("Credentials can't be saved right now", "The encryption key for saved credentials is not "
+                          "available on this server.", ["Use the credential for this session only, or ask the "
+                                                         "administrator to check PRAGENT_KEY_DIR (see INSTALL.md)."]),
+    "storage_unavailable": ("Storage problem", "PRAgent could not read or write its database.",
+                            ["Check that the data folder (or Docker volume) is writable and not full, then retry."]),
+    "credential_unreadable": ("Saved credential can't be read", "A saved credential could not be decrypted (the "
+                              "installation's encryption key changed).", ["Enter the credential again."]),
     "internal_error": ("Something went wrong", "The review failed unexpectedly.",
                        ["Press Run again. If it keeps failing, the server log has the details."]),
 }

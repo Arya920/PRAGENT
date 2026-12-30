@@ -20,11 +20,15 @@ log = logging.getLogger("pragent.jobs")
 MAX_KEPT_JOBS = 200
 ACTIVITY_IN_SNAPSHOT = 60
 FINAL_STATES = ("done", "failed", "cancelled")
+ANY = object()   # owner filter that matches every job (tests, the evaluation harness)
 
 
 class Job:
-    def __init__(self, repo: str, number: int, force: bool, tracer: Tracer, deps: Optional[Deps] = None):
+    def __init__(self, repo: str, number: int, force: bool, tracer: Tracer, deps: Optional[Deps] = None,
+                 owner: Optional[int] = None, sid: Optional[str] = None):
         self.id = tracer.job_id
+        self.owner = owner      # profile that started the review; only it can see or stop the job
+        self.sid = sid          # sign-in session that started it; signing out stops the job
         self.repo = repo
         self.number = number
         self.force = force
@@ -80,17 +84,18 @@ class JobManager:
         self._queue.put(None)
 
     # ------------------------------------------------------------------ public
-    def submit(self, repo: str, number: int, force: bool = False, deps: Optional[Deps] = None) -> Job:
-        """Queue a review. `deps` carries the caller's GitHub client; defaults to the factory's."""
+    def submit(self, repo: str, number: int, force: bool = False, deps: Optional[Deps] = None,
+               owner: Optional[int] = None, sid: Optional[str] = None) -> Job:
+        """Queue a review. `deps` carries the caller's GitHub client and AI models; defaults to the factory's."""
         with self._lock:
-            active = self._active_locked(repo, number)
+            active = self._active_locked(repo, number, owner)
             if active:
                 return active
             deps = deps or self._deps_factory()
             tracer = Tracer(uuid.uuid4().hex[:12], store=deps.store,
                             model=deps.llm.label if deps.llm else "none",
                             provider=deps.llm.provider if deps.llm else "none")
-            job = Job(repo, number, force, tracer, deps)
+            job = Job(repo, number, force, tracer, deps, owner=owner, sid=sid)
             self._jobs[job.id] = job
             while len(self._jobs) > MAX_KEPT_JOBS:
                 oldest_id = next(iter(self._jobs))
@@ -100,36 +105,55 @@ class JobManager:
         self._queue.put(job.id)
         return job
 
-    def get(self, job_id: str) -> Optional[Dict[str, Any]]:
-        with self._lock:
-            job = self._jobs.get(job_id)
-            if job is None:
-                return None
-            return job.snapshot(self._position_locked(job))
+    def _owned_locked(self, job_id: str, owner: Any) -> Optional[Job]:
+        job = self._jobs.get(job_id)
+        return job if job is not None and (owner is ANY or job.owner == owner) else None
 
-    def active(self, repo: str, number: int) -> Optional[Dict[str, Any]]:
+    def get(self, job_id: str, owner: Any = ANY) -> Optional[Dict[str, Any]]:
         with self._lock:
-            job = self._active_locked(repo, number)
+            job = self._owned_locked(job_id, owner)
             return job.snapshot(self._position_locked(job)) if job else None
 
-    def active_numbers(self, repo: str) -> Dict[int, str]:
+    def active(self, repo: str, number: int, owner: Any = ANY) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            job = self._active_locked(repo, number, owner)
+            return job.snapshot(self._position_locked(job)) if job else None
+
+    def active_numbers(self, repo: str, owner: Any = ANY) -> Dict[int, str]:
         with self._lock:
             return {j.number: j.status for j in self._jobs.values()
-                    if j.repo.lower() == repo.lower() and j.status in ("queued", "running")}
+                    if j.repo.lower() == repo.lower() and j.status in ("queued", "running")
+                    and (owner is ANY or j.owner == owner)}
 
-    def cancel(self, job_id: str) -> Optional[Dict[str, Any]]:
+    def cancel(self, job_id: str, owner: Any = ANY) -> Optional[Dict[str, Any]]:
         """Stop a job. A queued job is cancelled at once; a running one stops at its next model call or step."""
         with self._lock:
-            job = self._jobs.get(job_id)
+            job = self._owned_locked(job_id, owner)
             if job is None:
                 return None
-            if job.status == "queued":
-                job.status = "cancelled"
-                job.finished_at = now_iso()
-                job.error = describe("cancelled")
-            elif job.status == "running":
-                job.cancel_requested = True
+            self._cancel_locked(job)
             return job.snapshot(self._position_locked(job))
+
+    def cancel_where(self, *, sid: Optional[str] = None, owner: Optional[int] = None) -> int:
+        """Stop every unfinished job of a session (sign-out, expiry) or of a profile (account deleted)."""
+        stopped = 0
+        with self._lock:
+            for job in self._jobs.values():
+                if job.status in ("queued", "running") and \
+                        ((sid is not None and job.sid == sid) or (owner is not None and job.owner == owner)):
+                    self._cancel_locked(job)
+                    stopped += 1
+        return stopped
+
+    @staticmethod
+    def _cancel_locked(job: Job) -> None:
+        if job.status == "queued":
+            job.status = "cancelled"
+            job.finished_at = now_iso()
+            job.error = describe("cancelled")
+            job.deps = None
+        elif job.status == "running":
+            job.cancel_requested = True
 
     def wait(self, job_id: str, timeout: float = 30.0) -> Optional[Dict[str, Any]]:
         """Block until the job finishes (used by tests and the eval harness)."""
@@ -142,9 +166,10 @@ class JobManager:
         return self.get(job_id)
 
     # ------------------------------------------------------------------ internals
-    def _active_locked(self, repo: str, number: int) -> Optional[Job]:
+    def _active_locked(self, repo: str, number: int, owner: Any = ANY) -> Optional[Job]:
         for job in self._jobs.values():
-            if job.repo.lower() == repo.lower() and job.number == number and job.status in ("queued", "running"):
+            if job.repo.lower() == repo.lower() and job.number == number and job.status in ("queued", "running") \
+                    and (owner is ANY or job.owner == owner):
                 return job
         return None
 
@@ -187,4 +212,5 @@ class JobManager:
             job.status = "failed"
         finally:
             job.finished_at = now_iso()
+            job.deps = None   # drop the user's GitHub client and AI keys as soon as the review is over
             job.tracer.event("job", {"status": job.status, "review_id": job.review_id, "error": job.error})

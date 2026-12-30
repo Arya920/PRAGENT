@@ -5,14 +5,15 @@ from datetime import datetime, timezone
 import pytest
 import requests
 
-from pragent.config import Settings, parse_model_specs
+from pragent.config import Settings, parse_model_specs, with_keys
 from pragent.llm import (FakeLLM, Health, LLMError, LLMJSONError, ModelPool, OpenAICompatibleClient, RateGate,
                          RateLimitError, build_pools, chat_candidates, extract_json, parse_wait_seconds, ping)
 from pragent.store import Store
 from tests.fixtures.record_github import FakeResponse
 
-PROVIDERS = {"nvidia": {"base_url": "https://n/v1", "key_env": "TEST_NV_KEY", "rpm": 35, "limit_scope": "account"},
-             "openrouter": {"base_url": "https://o/v1", "key_env": "TEST_OR_KEY"}}
+PROVIDERS = {"nvidia": {"base_url": "https://n/v1", "needs_key": True, "rpm": 35, "limit_scope": "account"},
+             "openrouter": {"base_url": "https://o/v1", "needs_key": True},
+             "ollama": {"base_url": "http://localhost:11434/v1", "needs_key": False}}
 
 
 @pytest.mark.parametrize("text", [
@@ -423,28 +424,28 @@ def test_ping_reports_failures_as_data():
 
 # --------------------------------------------------------------------------- config
 def test_model_specs_keep_colons_skip_bad_entries_and_need_keys(monkeypatch):
-    monkeypatch.setenv("TEST_NV_KEY", "nvapi-real")
-    monkeypatch.setenv("TEST_OR_KEY", "your_openrouter_key_here")
+    monkeypatch.setenv("NVIDIA_API_KEY", "nvapi-from-env")          # the web app never reads keys from env
     errors = []
-    specs = parse_model_specs(["nvidia:qwen/q", "openrouter:qwen/qwen3-coder:free", "nope:x", "nvidia:qwen/q"],
-                              PROVIDERS, errors)
-    assert [s.label for s in specs] == ["nvidia:qwen/q", "openrouter:qwen/qwen3-coder:free"]
-    assert [s.ready for s in specs] == [True, False]               # placeholder key counts as missing
+    specs = parse_model_specs(["nvidia:qwen/q", "openrouter:qwen/qwen3-coder:free", "nope:x", "nvidia:qwen/q",
+                               "ollama:llama3"], PROVIDERS, errors)
+    assert [s.label for s in specs] == ["nvidia:qwen/q", "openrouter:qwen/qwen3-coder:free", "ollama:llama3"]
+    assert [s.ready for s in specs] == [False, False, True]            # no user key yet; ollama needs none
     assert len(errors) == 1 and "'nope:x'" in errors[0]
-    assert "nvapi-real" not in repr(specs[0]) and "api_key" not in specs[0].public()
+    keyed = with_keys(specs, {"nvidia": "nvapi-real"})
+    assert [s.ready for s in keyed] == [True, False, True] and specs[0].api_key is None
+    assert "nvapi-real" not in repr(keyed[0]) and "api_key" not in keyed[0].public()
 
 
-def test_settings_messages_and_pool_fallback(monkeypatch):
-    monkeypatch.setenv("TEST_NV_KEY", "nvapi-real")
-    monkeypatch.delenv("TEST_OR_KEY", raising=False)
-    assert any("pragent/llm_provider.py" in m for m in Settings(github_token=None).messages())
+def test_settings_messages_and_pools_from_one_users_keys():
+    assert any("pragent/llm_provider.py" in m for m in Settings().messages())
     errors = []
     master = parse_model_specs(["openrouter:big"], PROVIDERS, errors)
     workers = parse_model_specs(["nvidia:small"], PROVIDERS, errors)
-    settings = Settings(github_token=None, master_models=master, worker_models=workers)
-    assert any("No master model has its API key" in m for m in settings.messages())
-    pools = build_pools(settings)
+    settings = Settings(master_models=master, worker_models=workers)
+    assert settings.messages() == [] and settings.lineup_providers() == ["openrouter", "nvidia"]
+    pools = build_pools(settings, keys={"nvidia": "nvapi-real"})
     assert pools.master.labels == ["nvidia:small"] and pools.workers.labels == ["nvidia:small"]
-    none_ready = Settings(github_token=None, master_models=master)
-    assert any(m.startswith("No AI model is ready: add TEST_OR_KEY") for m in none_ready.messages())
-    assert build_pools(none_ready).master is None
+    both = build_pools(settings, keys={"nvidia": "nvapi-real", "openrouter": "sk-or-real"})
+    assert both.master.labels == ["openrouter:big"] and both.workers.labels == ["nvidia:small"]
+    assert build_pools(settings, keys={}).master is None
+    assert build_pools(Settings(master_models=master)).master is None   # specs carry no keys of their own

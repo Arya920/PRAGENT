@@ -1,0 +1,41 @@
+# PRAgent with Docker Compose. Start: docker compose up -d --build   Stop: docker compose stop
+# Or use the launchers: start.bat / stop.bat (Windows), ./start.sh / ./stop.sh (macOS, Linux).
+# Optional server settings: copy config.example.env to config.env. Never put tokens or API keys there.
+name: pragent
+
+services:
+  pragent:
+    build: .
+    image: pragent:local
+    container_name: pragent
+    init: true
+    restart: unless-stopped
+    ports:
+      # Only this computer can open PRAgent. Change the port with PRAGENT_PORT in config.env.
+      - "127.0.0.1:${PRAGENT_PORT:-5000}:5000"
+    env_file:
+      - path: ./config.env
+        required: false
+    environment:
+      # Fixed inside the container (they override config.env).
+      PRAGENT_HOST: "0.0.0.0"
+      PRAGENT_PORT: "5000"
+      PRAGENT_DB: /data/pragent.db
+      PRAGENT_KEY_DIR: /keys
+    volumes:
+      - pragent-data:/data
+      - pragent-keys:/keys
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    stop_grace_period: 20s
+
+volumes:
+  # Saved data and the encryption key survive restarts, rebuilds and upgrades.
+  # `docker compose down` keeps them; `docker compose down -v` deletes them (and every saved credential).
+  pragent-data:
+  pragent-keys:

@@ -1,9 +1,11 @@
+# What PRAgent needs to run. For tests and the portable Windows build: pip install -r requirements-dev.txt
 flask>=3.0
 requests>=2.31
 pyyaml>=6.0.1
 python-dotenv>=1.0
-pytest>=8.0
+# Production web server used by `python -m pragent`.
+waitress>=3.0
+# Encrypts saved GitHub tokens and AI provider keys (Fernet) on every platform.
+cryptography>=41
 # Uses the OS certificate store so HTTPS works behind TLS-inspecting proxies (Zscaler etc.).
 truststore>=0.9; python_version >= "3.10"
-# Encrypts saved GitHub tokens on macOS/Linux (Windows uses the built-in DPAPI instead).
-cryptography>=41; sys_platform != "win32"

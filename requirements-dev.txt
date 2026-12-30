@@ -1,0 +1,6 @@
+# Tests, lint and packaging. Runtime dependencies come from requirements.txt.
+-r requirements.txt
+pytest>=8.0
+pyflakes>=3.0
+# Only for scripts/build_portable.py (the Windows portable build).
+pyinstaller>=6.0

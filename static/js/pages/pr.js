@@ -134,7 +134,7 @@ export function renderPull(view, ctx, fullName, number) {
   // ------------------------------------------------------------------ section 1: changes
   function drawHeader(d) {
     const p = d.pull;
-    const rerun = h("button", { class: "btn secondary", type: "button", id: "rerun", title: "Start a fresh review (ignores the stored one)", onclick: () => startReview(true) }, "Run review again");
+    const rerun = d.ai_ready === false ? null : h("button", { class: "btn secondary", type: "button", id: "rerun", title: "Start a fresh review (ignores the stored one)", onclick: () => startReview(true) }, "Run review again");
     replace(headBox,
       h("div", { class: "ph-main" },
         h("h1", {}, p.title, h("span", { class: "h1-num" }, ` #${p.number}`)),
@@ -295,6 +295,20 @@ export function renderPull(view, ctx, fullName, number) {
     if (btn) { btn.disabled = busy; btn.textContent = busy ? "Review running…" : "Run review again"; }
   }
 
+  // No usable AI key for this user: the change facts still show; the rule check waits for a key.
+  function showNoAi(message) {
+    setBusy(false);
+    run = null;
+    replace(reviewBox, h("section", { class: "card setup-card" },
+      h("span", { class: "setup-icon", "aria-hidden": "true" }, "?"),
+      h("div", { class: "setup-main" },
+        h("h3", {}, "AI features are not configured"),
+        h("p", {}, message || "The rule check needs an AI provider key. Add one on the AI Models page; the changes above are shown without it."),
+        h("p", { class: "help" }, "Your keys are used only with your permission, only for the reviews you request.")),
+      h("a", { class: "btn", href: "#/models" }, "Go to AI Models")));
+    if (!state.summary && state.detail) drawSummary({ facts: state.detail.facts, ai: null, note: "Add an AI key on the AI Models page to get a plain-English AI summary of this pull request." });
+  }
+
   async function startReview(force) {
     setBusy(true);
     run = null;
@@ -305,7 +319,9 @@ export function renderPull(view, ctx, fullName, number) {
       if (ctx.alive()) poll(job_id);
     } catch (err) {
       setBusy(false);
-      if (ctx.alive()) replace(reviewBox, errorBox(err, () => startReview(force)));
+      if (!ctx.alive()) return;
+      if (err.code === "ai_not_configured") showNoAi(err.message);
+      else replace(reviewBox, errorBox(err, () => startReview(force)));
     }
   }
 
@@ -718,6 +734,7 @@ export function renderPull(view, ctx, fullName, number) {
       drawCommits(d.facts.commits || []);
       if (d.active_job) { setBusy(true); poll(d.active_job.job_id); }
       else if (d.latest_review && !d.latest_review.stale) loadReview(d.latest_review.id);
+      else if (d.ai_ready === false) showNoAi();
       else startReview(false);
     } catch (err) {
       if (!ctx.alive()) return;

@@ -1,8 +1,9 @@
-// Sign-in page: continue as a saved profile, or create one with a name and a GitHub token.
+// Sign-in page: continue as a profile this browser remembers, or sign in with a name and a GitHub token.
+// Saving the token is the user's explicit choice; nothing is preselected.
 import { endpoints } from "../api.js";
-import { h, replace, alertBox, errorBox, loading, relTime, extLink, avatar } from "../dom.js";
+import { h, replace, alertBox, errorBox, loading, relTime, extLink, avatar, storageChoice } from "../dom.js";
 
-const RESUME_NEEDS_TOKEN = new Set(["token_expired", "token_unreadable"]);
+const RESUME_NEEDS_TOKEN = new Set(["token_expired", "token_required"]);
 
 function hero() {
   const point = (text) => h("li", {}, h("span", { class: "tick", "aria-hidden": "true" }, "✓"), h("span", {}, text));
@@ -16,51 +17,57 @@ function hero() {
       point("Pick any repository your GitHub token can see"),
       point("Plain-English summary of every open pull request"),
       point("Checked against the repository's RULES.yaml")),
-    h("p", { class: "login-foot" }, "Runs on your computer. PRAgent only reads from GitHub; it never posts or merges anything."));
+    h("p", { class: "login-foot" }, "PRAgent only reads from GitHub; it never posts or merges anything. Your token and AI keys are used only for your own sessions."));
 }
 
 export function renderLogin(root, { onSignedIn, notice }) {
   const card = h("div", { class: "login-card" });
   replace(root, h("div", { class: "login-wrap" }, hero(), h("main", { class: "login-panel" }, card)));
   document.title = "Sign in · PRAgent";
-  let data = { profiles: [], env_token_available: false, token_storage: "" };
+  let data = { profiles: [], vault_available: true };
+  const noticeBox = (kind = "info") => (notice ? alertBox(kind, null, h("span", { text: notice })) : null);
 
-  async function load() {
-    replace(card, loading("Loading saved profiles…"));
+  async function load(message) {
+    replace(card, loading("Loading…"));
     try {
       data = await endpoints.profiles();
     } catch (err) {
-      replace(card, h("h2", {}, "Sign in to PRAgent"), h("div", { class: "mt" }, errorBox(err, load)));
+      replace(card, h("h2", {}, "Sign in to PRAgent"), h("div", { class: "mt" }, errorBox(err, () => load(message))));
       return;
     }
-    if (data.profiles.length) drawProfiles(notice ? alertBox("info", null, h("span", { text: notice })) : null);
-    else drawForm({ message: notice ? alertBox("info", null, h("span", { text: notice })) : null });
+    if (data.profiles.length) drawProfiles(message || noticeBox());
+    else drawForm({ message: message || noticeBox() });
   }
 
   function drawProfiles(message) {
     const status = h("div", { role: "status", "aria-live": "polite" }, message);
     const items = data.profiles.map((p) => {
+      const saved = p.token_saved && p.save_github_token;
       const go = h("button", { class: "profile-btn", type: "button", onclick: () => resume(p, go, status) },
         avatar(p),
         h("span", { class: "profile-text" },
           h("span", { class: "profile-name" }, `Continue as ${p.name}`),
-          h("span", { class: "profile-meta" }, `@${p.github_login} · previously used ${relTime(p.last_used_at)}`)),
+          h("span", { class: "profile-meta" }, `@${p.github_login} · ${saved ? `last used ${relTime(p.last_used_at)}` : "token not saved, enter it to continue"}`)),
         h("span", { class: "profile-go", "aria-hidden": "true" }, "→"));
-      const forget = h("button", { class: "btn ghost sm", type: "button", title: `Forget ${p.name} on this computer`,
-        "aria-label": `Forget ${p.name}`, onclick: () => forgetProfile(p, forget, status) }, "Forget");
+      const forget = h("button", { class: "btn ghost sm", type: "button", title: `Remove ${p.name} from this browser`,
+        "aria-label": `Remove ${p.name} from this browser`, onclick: () => forgetProfile(p, forget, status) }, "Remove");
       return h("li", { class: "profile-item" }, go, forget);
     });
     replace(card,
       h("h2", {}, "Welcome back"),
-      h("p", { class: "sub" }, "Choose your profile to continue, or create a new one."),
+      h("p", { class: "sub" }, "Profiles used in this browser. Choose yours, or sign in with another GitHub account."),
       status,
       h("ul", { class: "profile-list" }, items),
       h("div", { class: "divider" }, "or"),
-      h("button", { class: "btn secondary block", type: "button", onclick: () => drawForm({}) }, "+ Create a new profile"));
+      h("button", { class: "btn secondary block", type: "button", onclick: () => drawForm({}) }, "+ Sign in with another account"));
     card.querySelector(".profile-btn")?.focus();
   }
 
   async function resume(profile, button, status) {
+    if (!(profile.token_saved && profile.save_github_token)) {
+      drawForm({ name: profile.name, message: alertBox("info", null, h("span", {}, `${profile.name} chose not to save the GitHub token. Enter it to continue.`)) });
+      return;
+    }
     card.querySelectorAll("button").forEach((b) => { b.disabled = true; });
     replace(status, loading(`Checking ${profile.name}'s GitHub token…`));
     try {
@@ -68,7 +75,11 @@ export function renderLogin(root, { onSignedIn, notice }) {
       onSignedIn(user);
     } catch (err) {
       if (RESUME_NEEDS_TOKEN.has(err.code)) {
-        drawForm({ name: profile.name, message: alertBox("warn", "Please enter a new token", h("span", { text: err.message })) });
+        drawForm({ name: profile.name, message: alertBox("warn", "Please enter your token", h("span", { text: err.message })) });
+        return;
+      }
+      if (err.code === "not_remembered" || err.code === "profile_not_found") {
+        await load(alertBox("warn", null, h("span", { text: err.message })));
         return;
       }
       card.querySelectorAll("button").forEach((b) => { b.disabled = false; });
@@ -78,7 +89,7 @@ export function renderLogin(root, { onSignedIn, notice }) {
   }
 
   async function forgetProfile(profile, button, status) {
-    if (!confirm(`Forget ${profile.name} (@${profile.github_login})? The saved GitHub token is deleted from this computer.`)) return;
+    if (!confirm(`Remove ${profile.name} (@${profile.github_login}) from this browser's list?\n\nThis only affects this browser. To delete the account and everything saved for it, sign in and use Privacy & saved data.`)) return;
     button.disabled = true;
     try {
       await endpoints.forgetProfile(profile.id);
@@ -92,23 +103,32 @@ export function renderLogin(root, { onSignedIn, notice }) {
   function drawForm({ name = "", message = null }) {
     const nameInput = h("input", { type: "text", id: "login-name", name: "name", autocomplete: "name", maxlength: "60", required: true, value: name, placeholder: "e.g. Arya" });
     const tokenInput = h("input", { type: "password", id: "login-token", name: "token", autocomplete: "off", spellcheck: "false", placeholder: "ghp_… or github_pat_…", "aria-describedby": "token-help" });
-    const useEnv = data.env_token_available ? h("input", { type: "checkbox", id: "login-env" }) : null;
+    const reveal = h("button", { class: "reveal", type: "button", "aria-label": "Show token", "aria-pressed": "false",
+      onclick: () => {
+        const show = tokenInput.type === "password";
+        tokenInput.type = show ? "text" : "password";
+        reveal.textContent = show ? "Hide" : "Show";
+        reveal.setAttribute("aria-pressed", String(show));
+        reveal.setAttribute("aria-label", show ? "Hide token" : "Show token");
+      } }, "Show");
+    const choice = storageChoice("save-token", {
+      saveLabel: "Save my token, encrypted",
+      saveHelp: "Continue next time from this browser without pasting it again. You can stop saving it at any time.",
+      sessionLabel: "Use it for this session only",
+      sessionHelp: "Forgotten when you sign out, after a period of inactivity, or when PRAgent restarts.",
+      saveDisabled: !data.vault_available,
+      disabledNote: "Not available: this server cannot encrypt secrets right now.",
+    });
     const error = h("div", { role: "alert" });
     const submit = h("button", { class: "btn block", type: "submit" }, "Continue");
-
-    if (useEnv) {
-      useEnv.addEventListener("change", () => {
-        tokenInput.disabled = useEnv.checked;
-        if (useEnv.checked) tokenInput.value = "";
-      });
-    }
 
     const form = h("form", { novalidate: true, onsubmit: async (e) => {
       e.preventDefault();
       replace(error);
-      const body = { name: nameInput.value.trim(), token: tokenInput.value.trim(), use_env_token: !!(useEnv && useEnv.checked) };
+      const body = { name: nameInput.value.trim(), token: tokenInput.value.trim(), save_token: choice.value() };
       if (!body.name) { replace(error, alertBox("warn", null, h("span", {}, "Enter your name."))); nameInput.focus(); return; }
-      if (!body.use_env_token && !body.token) { replace(error, alertBox("warn", null, h("span", {}, "Paste your GitHub token."))); tokenInput.focus(); return; }
+      if (!body.token) { replace(error, alertBox("warn", null, h("span", {}, "Paste your GitHub token."))); tokenInput.focus(); return; }
+      if (body.save_token === null) { replace(error, alertBox("warn", null, h("span", {}, "Choose whether PRAgent should remember your token."))); choice.focus(); return; }
       submit.disabled = true;
       submit.textContent = "Checking the token with GitHub…";
       try {
@@ -118,26 +138,29 @@ export function renderLogin(root, { onSignedIn, notice }) {
         submit.disabled = false;
         submit.textContent = "Continue";
         replace(error, alertBox("bad", "Could not sign in", h("span", { text: err.message })));
-        (err.code === "invalid_name" ? nameInput : tokenInput).focus();
+        if (err.code === "invalid_name") nameInput.focus();
+        else if (err.code === "consent_required" || err.code === "vault_unavailable") choice.focus();
+        else tokenInput.focus();
       }
     } },
       h("div", { class: "field" }, h("label", { for: "login-name" }, "Your name"), nameInput),
-      h("div", { class: "field" }, h("label", { for: "login-token" }, "GitHub personal access token"), tokenInput,
-        h("p", { class: "help", id: "token-help" }, "Needs read access to repositories and pull requests: a classic token with the ",
+      h("div", { class: "field" }, h("label", { for: "login-token" }, "GitHub personal access token"),
+        h("div", { class: "secret-input" }, tokenInput, reveal),
+        h("p", { class: "help", id: "token-help" }, "Read access is enough: a classic token with the ",
           h("code", {}, "repo"), " scope, or a fine-grained token with Contents and Pull requests set to read. ",
           extLink("https://github.com/settings/tokens", "Create a token on GitHub ↗"))),
-      useEnv ? h("label", { class: "check", for: "login-env" }, useEnv, h("span", {}, "Use the GITHUB_TOKEN from the server's ", h("code", {}, ".env"), " file instead")) : null,
+      choice.el,
       error,
       submit,
       h("p", { class: "secure-note" }, h("span", { "aria-hidden": "true" }, "🔒"),
-        h("span", {}, `Your token is checked with GitHub, then stored encrypted on this computer${data.token_storage ? ` (${data.token_storage})` : ""}. It is never sent back to the browser.`)));
+        h("span", {}, "Your token is checked with GitHub and is never sent back to the browser. If you save it, it is encrypted on the PRAgent server and only used for your sessions.")));
 
     replace(card,
-      h("h2", {}, data.profiles.length ? "Create a new profile" : "Sign in to PRAgent"),
+      h("h2", {}, data.profiles.length ? "Sign in with your GitHub account" : "Sign in to PRAgent"),
       h("p", { class: "sub" }, "Your name is shown in the app. The token lets PRAgent read your repositories and pull requests."),
       message,
       form,
-      data.profiles.length ? h("button", { class: "btn ghost mt", type: "button", onclick: () => drawProfiles(null) }, "← Back to saved profiles") : null);
+      data.profiles.length ? h("button", { class: "btn ghost mt", type: "button", onclick: () => drawProfiles(null) }, "← Back to profiles") : null);
     (name ? tokenInput : nameInput).focus();
   }
 

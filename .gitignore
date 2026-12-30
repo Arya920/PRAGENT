@@ -8,3 +8,8 @@ __pycache__/
 *.log
 pragent_v1.zip
 .vscode/
+config.env
+keys/
+dist/
+build/
+*.spec

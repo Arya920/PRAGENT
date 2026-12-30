@@ -38,7 +38,7 @@ export async function api(path, { method = "GET", body } = {}) {
 }
 
 // The server answers these when the session has ended; app.js then shows the sign-in page.
-const SIGNED_OUT_CODES = new Set(["login_required", "token_unreadable"]);
+const SIGNED_OUT_CODES = new Set(["login_required", "session_expired", "github_unauthorized"]);
 
 export function repoPath(fullName) {
   const [owner, repo] = String(fullName).split("/");
@@ -68,6 +68,14 @@ export const endpoints = {
   models: () => api("/models"),
   checkModels: () => api("/models/check", { method: "POST" }),
   discoverModels: () => api("/models/discover", { method: "POST" }),
+  aiProviders: () => api("/ai/providers"),
+  validateKey: (provider, key) => api(`/ai/keys/${encodeURIComponent(provider)}/validate`, { method: "POST", body: key ? { key } : {} }),
+  saveKey: (provider, key, save, authorized) => api(`/ai/keys/${encodeURIComponent(provider)}`, { method: "PUT", body: { key, save, authorized } }),
+  authorizeKey: (provider, authorized) => api(`/ai/keys/${encodeURIComponent(provider)}`, { method: "PATCH", body: { authorized } }),
+  removeKey: (provider) => api(`/ai/keys/${encodeURIComponent(provider)}`, { method: "DELETE" }),
+  account: () => api("/account"),
+  tokenStorage: (save) => api("/account/github-token", { method: "PUT", body: { save } }),
+  deleteAccount: () => api("/account", { method: "DELETE" }),
   review: (id) => api(`/reviews/${Number(id)}`),
   dismiss: (id, fingerprint, reason) => api(`/reviews/${Number(id)}/findings/dismiss`, { method: "POST", body: { fingerprint, reason } }),
   undismiss: (id, fingerprint) => api(`/reviews/${Number(id)}/findings/undismiss`, { method: "POST", body: { fingerprint } }),

@@ -174,7 +174,7 @@ export function renderOverview(view, ctx, fullName) {
       waiting ? h("p", { class: "writing" }, h("span", { class: "th-spin", "aria-hidden": "true" }), "Writing a short AI summary…") : null,
       areas.length ? [h("div", { class: "mini-title" }, "Where things live"),
         h("ul", { class: "areas" }, areas.map((a) => h("li", {}, h("span", { class: "area-path" }, a.path), h("span", { class: "area-what" }, a.what))))] : null,
-      brief.note ? h("p", { class: "help" }, brief.note) : null,
+      brief.note ? h("p", { class: "help" }, brief.note, o.ai_ready === false ? [" ", h("a", { href: "#/models" }, "Go to AI Models →")] : null) : null,
       h("div", { class: "about-facts" },
         h("div", {}, h("span", {}, "Default branch"), h("strong", {}, h("span", { class: "branch" }, o.default_branch))),
         h("div", {}, h("span", {}, "Last commit"), h("strong", { title: fullTime(o.last_commit_date) }, relTime(o.last_commit_date))),

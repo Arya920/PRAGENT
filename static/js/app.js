@@ -1,6 +1,6 @@
 // Boot (session check), hash router, sidebar and configuration banner.
 import { endpoints } from "./api.js";
-import { h, replace, alertBox, errorBox, toast } from "./dom.js";
+import { h, replace, alertBox, errorBox, toast, openDialog } from "./dom.js";
 import { renderAccount } from "./account.js";
 import { renderLogin } from "./pages/login.js";
 import { renderRepos } from "./pages/repos.js";
@@ -102,18 +102,52 @@ async function loadConfig() {
     return;
   }
   const llm = config.llm || {};
+  const setup = config.ai_setup || {};
   const total = llm.ready_count || 0;
   const usable = llm.usable_count != null ? llm.usable_count : total;
-  const aiText = !llm.ready ? "not set up" : usable === total ? `${total} model${total === 1 ? "" : "s"} ready`
-    : `${usable} of ${total} models usable`;
+  const aiText = !llm.ready ? (setup.enabled === false ? "turned off" : "add an API key")
+    : usable === total ? `${total} model${total === 1 ? "" : "s"} ready` : `${usable} of ${total} models usable`;
   replace(sideStatus,
-    h("a", { class: "status-row status-link", href: "#/models", title: "See and test the AI models" },
+    h("a", { class: "status-row status-link", href: "#/models", title: llm.ready ? "See and test the AI models" : "Add an AI key on the AI Models page" },
       h("span", { class: `dot ${!llm.ready || !usable ? "bad" : usable < total ? "warn" : "ok"}`, "aria-hidden": "true" }),
       h("span", {}, h("strong", {}, "AI: "), aiText)),
-    llm.model ? h("div", { class: "model", title: "Lead model (change in pragent/llm_provider.py)" }, llm.model) : null,
+    llm.model ? h("div", { class: "model", title: "Lead model" }, llm.model) : null,
     h("div", { class: "status-row" }, h("span", { class: "dot ok", "aria-hidden": "true" }),
       h("span", {}, h("strong", {}, "GitHub: "), user ? `@${user.github_login}` : "signed in")));
   replace(banner, (config.messages || []).map((m) => alertBox("warn", null, h("span", { text: m }))));
+}
+
+// ---------------------------------------------------------------- AI setup prompt
+// Shown once per user per browser tab when AI features cannot run (no usable key, or a key the provider rejects).
+function promptKey() {
+  return user ? `pragent:ai-prompt:${user.id}` : null;
+}
+
+function maybeAskForAi() {
+  const setup = config && config.ai_setup;
+  if (!user || !setup || !setup.enabled || setup.ready) return;
+  if ((location.hash || "").startsWith("#/models")) return;
+  try { if (sessionStorage.getItem(promptKey())) return; } catch { /* storage blocked: ask anyway */ }
+  const remember = () => { try { sessionStorage.setItem(promptKey(), "1"); } catch { /* ignore */ } };
+  const attention = setup.attention || [];
+  const title = attention.length ? "Your AI Key Needs Attention" : "AI Features Are Not Configured";
+  const lead = attention.length
+    ? h("p", {}, `${attention.map((a) => a.name).join(" and ")} rejected your key, so AI features are paused until you update it on the AI Models page.`)
+    : h("p", {}, "To use PRAgent's AI-powered features, please configure your API keys on the AI Models page.");
+  openDialog(title, "info", [
+    lead,
+    h("ul", { class: "modal-list" },
+      h("li", {}, h("strong", {}, "Needs a key: "), "AI pull request reviews and the short AI summary of each repository."),
+      h("li", {}, h("strong", {}, "Works now: "), "browsing repositories, pull requests, file changes and RULES.yaml.")),
+    h("p", { class: "help" }, "Your API keys are only used with your permission, only for the reviews you request, and never shared with other users."),
+  ], {
+    icon: "?",
+    onDismiss: remember,
+    actions: [
+      { text: "Not now", cls: "ghost" },
+      { text: "Go to AI Models", onClick: () => { remember(); location.hash = "#/models"; } },
+    ],
+  });
 }
 
 // ---------------------------------------------------------------- session
@@ -122,10 +156,20 @@ async function enterApp(signedIn) {
   loginRoot.hidden = true;
   replace(loginRoot);
   shell.hidden = false;
-  renderAccount(account, user, { onSignOut: signOut, onForget: forgetProfile });
+  drawAccount();
   await loadConfig();   // pages read the configuration, so it must be loaded before the first route
   loadSidebar();
   route();
+  maybeAskForAi();
+}
+
+function drawAccount() {
+  renderAccount(account, user, {
+    onSignOut: signOut,
+    onForget: forgetProfile,
+    onDeleted: () => { resetLocation(); showLogin("Your account and everything saved for it were deleted."); },
+    onUserChange: (u) => { if (u && user && u.id === user.id) { user = u; drawAccount(); } },
+  });
 }
 
 function showLogin(notice) {
@@ -153,7 +197,7 @@ async function signOut() {
 }
 
 async function forgetProfile() {
-  if (!user || !confirm(`Forget ${user.name} (@${user.github_login}) on this computer? The saved GitHub token is deleted and you are signed out.`)) return;
+  if (!user || !confirm(`Remove ${user.name} (@${user.github_login}) from this browser and sign out?\n\nYour saved account stays on the server; you can sign in with your GitHub token again. To delete it, use Privacy & saved data instead.`)) return;
   try {
     await endpoints.forgetProfile(user.id);
     resetLocation();
@@ -165,9 +209,9 @@ async function forgetProfile() {
 
 async function boot() {
   try {
-    const { user: current } = await endpoints.session();
+    const { user: current, expired } = await endpoints.session();
     if (current) await enterApp(current);
-    else showLogin();
+    else showLogin(expired ? SIGNED_OUT_NOTICE.session_expired : undefined);
   } catch (err) {
     loginRoot.hidden = false;
     replace(loginRoot, h("div", { class: "login-panel" }, h("div", { class: "login-card" },
@@ -175,11 +219,16 @@ async function boot() {
   }
 }
 
+const SIGNED_OUT_NOTICE = {
+  session_expired: "Your session ended after a period of inactivity. Sign in again to continue.",
+  github_unauthorized: "GitHub no longer accepts your token (it may have expired or been revoked). Sign in with a new token.",
+};
+
 window.addEventListener("pragent:signed-out", (e) => {
   if (!user) return;
   const detail = e.detail || {};
-  showLogin(detail.code === "token_unreadable" ? detail.message
-    : "Your session has ended (PRAgent was restarted, or you signed out in another tab). Choose your profile to continue.");
+  showLogin(SIGNED_OUT_NOTICE[detail.code]
+    || "Your session has ended (PRAgent was restarted, or you signed out in another tab). Choose your profile to continue.");
 });
 window.addEventListener("hashchange", route);
 boot();
