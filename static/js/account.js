@@ -1,6 +1,8 @@
-// Account button in the top-right corner: who is signed in, privacy & saved data, sign out, remove from this browser.
+// Account button in the top-right corner: who is signed in, My Account (saved data, privacy, delete the account),
+// sign out, remove from this browser.
 import { endpoints } from "./api.js";
 import { h, replace, avatar, extLink, loading, errorBox, openDialog, toast, relTime } from "./dom.js";
+import { confirmAccountDeletion, DELETE_MESSAGE } from "./deleteAccount.js";
 
 let cleanup = null;
 
@@ -32,7 +34,7 @@ export function renderAccount(el, user, { onSignOut, onForget, onDeleted, onUser
     h("div", { class: "account-note" }, h("span", { "aria-hidden": "true" }, "🔒"),
       h("span", {}, tokenSaved(user) ? "GitHub token saved, encrypted" : "GitHub token used for this session only")),
     extLink(`https://github.com/${user.github_login}`, "View GitHub profile ↗", "menu-item"),
-    item("Privacy & saved data…", () => privacyDialog(user, { onDeleted, onUserChange })),
+    item("My Account…", () => myAccountDialog(user, { onDeleted, onUserChange })),
     item("Switch profile / sign out", onSignOut),
     item("Remove from this browser…", onForget, "danger"));
   menu.querySelectorAll("a.menu-item").forEach((a) => a.setAttribute("role", "menuitem"));
@@ -56,10 +58,10 @@ export function renderAccount(el, user, { onSignOut, onForget, onDeleted, onUser
   replace(el, button, menu);
 }
 
-// What PRAgent keeps for this account, and the controls to change or delete it.
-function privacyDialog(user, { onDeleted, onUserChange }) {
+// My Account: what PRAgent keeps for this account, and the controls to change it or delete the account.
+function myAccountDialog(user, { onDeleted, onUserChange }) {
   const body = h("div", { class: "prv" }, loading("Loading your saved data…"));
-  const dlg = openDialog("Privacy & saved data", "info", body, { icon: "🔒", wide: true, buttonText: "Done" });
+  const dlg = openDialog("My Account", "info", body, { icon: "🔒", wide: true, buttonText: "Done" });
 
   async function load() {
     replace(body, loading("Loading your saved data…"));
@@ -124,24 +126,18 @@ function privacyDialog(user, { onDeleted, onUserChange }) {
           h("li", {}, `This browser remembers your profile for ${a.remember_days} days after you last used it.`),
           a.user && a.user.created_at ? h("li", {}, `Profile created ${relTime(a.user.created_at)}.`) : null)),
       h("section", { class: "prv-section danger-zone" },
-        row("Delete my account",
-          h("p", { class: "help" }, "Deletes your profile, saved GitHub token, AI keys, saved repositories and review decisions from this server, and signs you out. Stored reviews of shared repositories stay for other users."),
-          h("button", { class: "btn danger sm", type: "button", onclick: deleteAccount }, "Delete account…"))));
+        row("Delete Account",
+          h("p", { class: "help" }, DELETE_MESSAGE),
+          h("button", { class: "btn danger sm", type: "button", onclick: deleteAccount }, "Delete Account"))));
   }
 
-  async function deleteAccount(e) {
-    const btn = e.currentTarget;
-    if (!confirm(`Delete ${user.name} (@${user.github_login}) and everything saved for it?\n\nThis cannot be undone.`)) return;
-    btn.disabled = true;
-    try {
-      await endpoints.deleteAccount();
-      dlg.close();
-      toast("Your account and saved data were deleted");
-      if (onDeleted) onDeleted();
-    } catch (err) {
-      btn.disabled = false;
-      toast(err.message);
-    }
+  function deleteAccount() {
+    confirmAccountDeletion(user, {
+      onDeleted: (result) => {
+        if (dlg.open) dlg.close();
+        if (onDeleted) onDeleted(result);
+      },
+    });
   }
 
   load();

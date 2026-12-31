@@ -25,9 +25,14 @@ browser ──HTTP──► waitress ─► Flask app (pragent/app.py)
     pools, and AI endpoints answer `409 ai_not_configured`.
   - The server never reads user credentials from the environment, and never returns a secret to the browser
     (only a masked hint such as `••••k9Qz`).
-- **Shared data.** Reviews, dismissals and project briefs are stored per repository and shared between users.
-  They are only reachable through endpoints that first read the repository with the caller's own token, so a
-  user sees them only for repositories GitHub lets them read. Saved repositories and decisions are per profile.
+- **Per-user data.** Everything a user creates carries their `profile_id`: saved repositories (`profile_repos`),
+  reviews, decisions, dismissals, cached AI answers (`llm_cache`, key = SHA-256 of owner + request, pruned after
+  30 days) and review events. Reads filter by owner (`profile_id IS ?`), so one user never sees another's reviews.
+  Inserts of owned rows only happen while the owner exists (`_OWNER_ALIVE` in `store.py`), so a review still
+  running when its account is deleted cannot write data back. Only the repository metadata table (`repos`) is
+  shared; rows nobody has saved any more are removed. Project briefs are an in-memory cache keyed per user
+  (at most 200 entries). Rows with no owner come only from tests and the offline evaluation harness; databases
+  from versions that shared reviews are upgraded by deleting those owner-less rows (logged once at start-up).
 - **Process model.** Sessions and running jobs live in memory, so run **one** PRAgent process per database. Do not
   scale it out behind a load balancer. Restarting ends every session; saved credentials make that painless.
 
@@ -47,7 +52,7 @@ Review pipeline, models and rules: see the [README](../README.md) sections 3, 5 
 | Logs and errors | `redact.py` is a filter on every log handler. It masks anything shaped like a GitHub token, an AI key (`fai_`, `gsk_`, `nvapi-`, `sk-or-` …) or a `Bearer`/`api_key=` value, including in tracebacks. Error messages are written without credentials. |
 | Browser hardening | CSP `default-src 'self'` (no inline script), `X-Frame-Options: DENY`, `nosniff`, `no-referrer`, `Cache-Control: no-store` for the API. |
 | Upgrades from older versions | Tokens saved by older versions (DPAPI or a key next to the DB) are wiped at start-up and the old key file is retired; those users sign in once more. |
-| Deletion | *Privacy & saved data*: stop saving the token, remove any AI key, or delete the account (profile, credentials, device links, saved repos, decisions). |
+| Deletion | *My Account*: stop saving the token, remove any AI key, or **Delete Account**. Every entry point (My Account, the sign-in page) calls `DELETE /api/v1/account` → `AccountService.delete` (`accounts.py`): `Store.delete_account` removes all of the account's rows in one `BEGIN IMMEDIATE` transaction with `secure_delete` on (all or nothing; a failure answers `503 deletion_failed` and nothing is deleted), then its jobs are cancelled and forgotten, all its sessions end (dropping in-memory tokens and keys) and its in-memory briefs are cleared. Proof of ownership is the signed-in session or, from the sign-in page, the account's GitHub token checked with GitHub. *Remove* (`DELETE /api/v1/profiles/<id>`) only unlinks this browser. |
 
 Limits: anyone with both the database **and** the key file can decrypt saved credentials, so protect the host
 and backups that contain both. PRAgent has no passwords of its own: GitHub token ownership is the identity.
@@ -204,7 +209,7 @@ python scripts/build_portable.py
 | `GET /api/v1/profiles`, `DELETE /api/v1/profiles/<id>` | This browser's remembered profiles (no secrets); remove one from this browser. |
 | `GET /api/v1/account` | The signed-in user's token storage, AI keys (masked), session limits. |
 | `PUT /api/v1/account/github-token` | `{"save": true\|false}`: start or stop saving the GitHub token. |
-| `DELETE /api/v1/account` | Delete the profile and everything saved for it. |
+| `DELETE /api/v1/account` | `{"confirm": "DELETE", "profile_id"?: 1, "token"?: "ghp_…"}`: permanently delete the account and all of its data. Proof: the session, or `token` (sign-in page). `200 {"deleted": true, "removed": {table: rows}, "warnings": []}`; errors `400 confirmation_required / invalid_profile / invalid_token`, `401 login_required / session_expired`, `403 forbidden` (profile_id is not the caller's), `404 profile_not_found`, `503 deletion_failed` (nothing deleted). |
 | `GET /api/v1/ai/providers` | Providers with the user's key status (masked), sign-up links, AI readiness. |
 | `POST /api/v1/ai/keys/<provider>/validate` | Validate `{"key"}` without saving, or re-check the stored key (no body). |
 | `PUT /api/v1/ai/keys/<provider>` | Add or replace a key: `{"key", "authorized": true, "save": true\|false}`. |

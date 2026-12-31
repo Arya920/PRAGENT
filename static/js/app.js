@@ -167,12 +167,16 @@ function drawAccount() {
   renderAccount(account, user, {
     onSignOut: signOut,
     onForget: forgetProfile,
-    onDeleted: () => { resetLocation(); showLogin("Your account and everything saved for it were deleted."); },
+    onDeleted: (result) => {
+      resetLocation();
+      const leftovers = result && (result.warnings || []).length ? " Some temporary data in the server's memory is cleared when PRAgent restarts." : "";
+      showLogin(`Your account and all of its data were permanently deleted.${leftovers}`, "ok");
+    },
     onUserChange: (u) => { if (u && user && u.id === user.id) { user = u; drawAccount(); } },
   });
 }
 
-function showLogin(notice) {
+function showLogin(notice, noticeKind) {
   user = null;
   config = null;
   pageToken++;   // stops timers and pending renders of the page that was open
@@ -182,7 +186,7 @@ function showLogin(notice) {
   replace(sideRepos);
   shell.hidden = true;
   loginRoot.hidden = false;
-  renderLogin(loginRoot, { notice, onSignedIn: (u) => { enterApp(u); toast(`Signed in as ${u.name}`); } });
+  renderLogin(loginRoot, { notice, noticeKind, onSignedIn: (u) => { enterApp(u); toast(`Signed in as ${u.name}`); } });
 }
 
 // Explicit sign-out or switch: the next profile starts on the Repositories page, not the previous user's page.
@@ -197,7 +201,7 @@ async function signOut() {
 }
 
 async function forgetProfile() {
-  if (!user || !confirm(`Remove ${user.name} (@${user.github_login}) from this browser and sign out?\n\nYour saved account stays on the server; you can sign in with your GitHub token again. To delete it, use Privacy & saved data instead.`)) return;
+  if (!user || !confirm(`Remove ${user.name} (@${user.github_login}) from this browser and sign out?\n\nYour saved account stays on the server; you can sign in with your GitHub token again. To delete it, use My Account instead.`)) return;
   try {
     await endpoints.forgetProfile(user.id);
     resetLocation();

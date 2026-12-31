@@ -51,9 +51,10 @@ def _traceai_tracer() -> Any:
 
 class Tracer:
     def __init__(self, job_id: str, store: Any = None, on_update: Optional[Callable[[], None]] = None,
-                 model: str = "", provider: str = ""):
+                 model: str = "", provider: str = "", owner: Optional[int] = None):
         self.job_id = job_id
         self.store = store
+        self.owner = owner      # profile whose review this is; its stored events are deleted with the account
         self.on_update = on_update
         self.model = model
         self.provider = provider
@@ -84,7 +85,7 @@ class Tracer:
     def event(self, kind: str, payload: Dict[str, Any]) -> None:
         if self.store is not None:
             try:
-                self.store.add_event(self.job_id, kind, payload)
+                self.store.add_event(self.job_id, kind, payload, profile_id=self.owner)
             except Exception:
                 log.exception("could not store trace event")
 

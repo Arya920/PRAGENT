@@ -443,6 +443,9 @@ class Judgement:
     results: List[LLMResult] = field(default_factory=list)
 
 
+JUDGE_CONTEXT_LINES = 6   # lines shown above and below a finding, so the lead model sees the surrounding code
+
+
 def _context(lines: Optional[List[str]], line: Optional[int], radius: int = 3) -> str:
     if not lines or not line or line > len(lines):
         return ""
@@ -457,7 +460,7 @@ def judge_findings(llm: LLMClient, *, findings: List[Tuple[str, Finding, str]], 
     blocks = []
     for fid, f, reason in findings:
         rule = ruleset.get(f.rule_id)
-        ctx = _context(head_lines.get(f.path), f.line) or f"  {f.line}: {f.quote}"
+        ctx = _context(head_lines.get(f.path), f.line, radius=JUDGE_CONTEXT_LINES) or f"  {f.line}: {f.quote}"
         blocks.append(f"[{fid}] {f.rule_id} [{rule.severity if rule else '?'}]: {rule.rule if rule else ''}\n"
                       f"  {f.path} line {f.line}. Checker says: {f.problem}"
                       + (f" ({reason})" if reason else "") + f"\n{ctx}")
@@ -472,8 +475,9 @@ def judge_findings(llm: LLMClient, *, findings: List[Tuple[str, Finding, str]], 
         f"{passed} other rule(s) passed.\n\n"
         "For each possible violation decide: 'confirm' (a real violation of that rule, introduced by this PR), "
         "'reject' (not a violation, or a misread of the code) or 'unsure'. Read each rule literally: a rule that "
-        "forbids something is broken only when the added code does that thing. Reject false alarms firmly, but do not "
-        "reject real problems. You may ask for a recheck of at most 2 unsure rules. Then write a summary of 1-3 "
+        "forbids something is broken only when the added code does that thing. Reject only clear false alarms; if the "
+        "code shown is not enough to decide, answer 'unsure' (a person will look). You may ask for a recheck of at "
+        "most 2 unsure rules. Then write a summary of 1-3 "
         "plain-English sentences for a non-technical admin: does this PR follow the rules, and what must change?\n"
         'Reply as: {"verdicts": [{"id": "F1", "decision": "confirm", "reason": "one sentence"}], '
         '"recheck": [{"rule_id": "ID", "why": "what to look at"}], "summary": "..."}'

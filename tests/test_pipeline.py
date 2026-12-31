@@ -1,4 +1,4 @@
-﻿import pytest
+import pytest
 
 from pragent.llm import FakeLLM, Health, LLMError, ModelPool, RateLimitError
 from pragent.pipeline import Deps, PipelineError, run_review
@@ -42,12 +42,50 @@ def test_bad_pr_end_to_end(settings):
     assert store.events("t")
 
 
-def test_good_pr_is_clean(settings):
+def test_good_pr_with_an_unprovable_ai_claim_needs_a_check(settings):
+    # The AI says SEC-002 fails but quotes code that is not in the PR. The claim is dropped, yet the rule must
+    # not silently show as passed: it is "uncertain" and the verdict asks a person to check.
     _, out, _ = review(settings, 2, ticketdesk_llm())
     assert out["findings"] == []
     assert [d["reason"] for d in out["dropped"]] == ["quote_mismatch"]
+    assert out["verdict"]["code"] == "needs_review"
+    rules = statuses(out)
+    assert rules.pop("SEC-002") == "uncertain"
+    assert set(rules.values()) <= {"passed", "not_applicable"}
+    sec2 = next(c for c in out["rule_results"] if c["rule_id"] == "SEC-002")
+    assert "could not be matched to the changed lines" in sec2["reason"] and "backend/repository.py" in sec2["reason"]
+
+
+def test_clean_pr_without_hallucinations_is_clean(settings):
+    _, out, _ = review(settings, 2, ticketdesk_llm(hallucinate=False))
+    assert out["findings"] == [] and out["dropped"] == []
     assert out["verdict"]["code"] == "clean"
     assert set(statuses(out).values()) <= {"passed", "not_applicable"}
+
+
+def test_rule_with_a_claim_about_unchanged_code_still_passes(settings):
+    # API-001's made-up finding quotes create_app().run(...), a line this PR only re-saved (whitespace).
+    _, out, _ = review(settings, 1, ticketdesk_llm())
+    api1 = next(c for c in out["rule_results"] if c["rule_id"] == "API-001")
+    assert api1["status"] == "passed" and "did not change" in api1["reason"]
+
+
+def test_judge_rejected_failure_is_not_shown_as_passed(settings):
+    inner = ticketdesk_llm(use_tools=False)
+
+    def handler(messages, purpose):
+        if purpose.startswith("judge"):
+            import re
+            ids = re.findall(r"^\[(F\d+)\] (\S+)", messages[-1]["content"], re.M)
+            return {"verdicts": [{"id": i, "decision": "reject" if rid == "SEC-003" else "confirm",
+                                  "reason": "Looks fine to me." if rid == "SEC-003" else "Real."}
+                                 for i, rid in ids], "recheck": [], "summary": "s"}
+        return inner.handler(messages, purpose)
+
+    _, out, _ = review(settings, 1, FakeLLM(handler))
+    sec3 = next(c for c in out["rule_results"] if c["rule_id"] == "SEC-003")
+    assert sec3["status"] == "uncertain" and "rejected by the lead model" in sec3["reason"]
+    assert out["verdict"]["code"] == "needs_review"     # was "comments_only" with SEC-003 shown as passed
 
 
 def test_same_head_is_reused_unless_forced(settings):
