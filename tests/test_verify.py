@@ -88,6 +88,40 @@ def test_ambiguous_reanchor_is_dropped(spec_rules):
 def test_whitespace_only_line_cannot_carry_a_finding(spec_rules, pr1_ctxs):
     result = run(spec_rules, pr1_ctxs, f(rule_id="API-001", line=65, quote="create_app"))
     assert reasons(result) == ["line_not_added"]
+    assert result.dropped[0]["unchanged"] is True and "did not change" in result.dropped[0]["detail"]
+
+
+def test_quote_not_in_the_pr_at_all_is_not_called_unchanged_code(spec_rules, pr1_ctxs):
+    result = run(spec_rules, pr1_ctxs, f(line=65, quote="this text is not on any added line"))
+    assert reasons(result) == ["line_not_added"] and "unchanged" not in result.dropped[0]
+
+
+def test_quote_of_existing_code_is_marked_unchanged_from_the_head_file(spec_rules, pr1_ctxs):
+    head = ["x"] * 80
+    head[48] = DEF
+    head[9] = "SECRET_KEY = 'dev-only-key'"
+    result = run(spec_rules, pr1_ctxs, f(line=10, quote="SECRET_KEY = 'dev-only-key'"),
+                 head_lines={"backend/app.py": head})
+    assert reasons(result) == ["line_not_added"]
+    assert result.dropped[0]["unchanged"] is True and "(line 10)" in result.dropped[0]["detail"]
+
+
+def test_multi_line_quote_matches_the_line_it_points_to(spec_rules, pr1_ctxs):
+    result = run(spec_rules, pr1_ctxs, f(quote=ROUTE.strip() + "\n" + DEF.strip()))
+    assert reasons(result) == []
+    assert [(v.line, v.quote) for v in result.verified] == [(49, DEF.strip())]
+
+
+def test_line_number_off_by_one_inside_the_added_block_is_corrected(spec_rules, pr1_ctxs):
+    result = run(spec_rules, pr1_ctxs, f(line=50))                   # line 50 is added too, but holds other code
+    assert reasons(result) == [] and [v.line for v in result.verified] == [49]
+    assert result.reanchored == [{"rule_id": "SEC-003", "path": "backend/app.py", "from": 50, "to": 49}]
+
+
+@pytest.mark.parametrize("path", ["./backend/app.py", "/backend/app.py", "backend\\app.py", "b/backend/app.py"])
+def test_path_spellings_of_a_changed_file_are_accepted(spec_rules, pr1_ctxs, path):
+    result = run(spec_rules, pr1_ctxs, f(path=path))
+    assert reasons(result) == [] and [v.path for v in result.verified] == ["backend/app.py"]
 
 
 def test_renamed_file_accepts_previous_path(spec_rules):

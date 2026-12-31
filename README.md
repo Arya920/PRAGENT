@@ -164,7 +164,9 @@ token with read-only *Contents*, *Pull requests* and *Metadata*). The token is c
 (`GET /user`) first. PRAgent then **asks** whether to save it (encrypted, so this browser can continue
 later) or use it for this session only. Nothing is saved without that choice. Next time, a remembered
 browser offers **Continue as Arya**. The account menu in the top-right corner shows who is signed in and
-has *Switch profile / sign out*, *Privacy & saved data* and *Delete account…*.
+has *My Account* (saved data, privacy, **Delete Account**), *Switch profile / sign out* and *Remove from
+this browser*. An account can also be deleted from the sign-in page (**Delete** next to a profile, or
+*Delete an account permanently…*), which asks for that account's GitHub token as proof of ownership.
 
 How credentials are stored (SQLite database, default `data\pragent.db`):
 
@@ -178,8 +180,15 @@ How credentials are stored (SQLite database, default `data\pragent.db`):
   logs.
 - A saved token can only be resumed from the browser that saved it (a remembered-browser cookie). A
   restart of PRAgent ends every session.
-- Saved repositories, decisions and AI keys are **per user**. Stored reviews and dismissed findings are
-  shared per repository, and only users whose GitHub token can read the repository see them.
+- Everything a user creates is **per user**: saved repositories, reviews, decisions, dismissed findings,
+  AI keys, cached AI answers (kept at most 30 days) and review activity. Two people reviewing the same
+  repository each get their own reviews.
+- **Deleting an account** (My Account → *Delete Account*, or the sign-in page with the account's GitHub
+  token; you type `DELETE` to confirm) removes all of the above, the saved GitHub token and the browser
+  links in one database transaction, stops the account's running reviews and ends all of its sessions. If
+  the database cannot be written, nothing is deleted and PRAgent says so. Signing up again with the same
+  GitHub account starts a new, empty account. *Remove* on the sign-in page only forgets the profile on that
+  browser; it does not delete anything on the server.
 
 Then:
 

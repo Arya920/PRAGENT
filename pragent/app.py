@@ -18,6 +18,7 @@ import sqlite3
 import sys
 import threading
 import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace as with_fields
 from datetime import datetime, timedelta, timezone
@@ -27,6 +28,7 @@ from flask import Flask, g, jsonify, request, send_from_directory, session
 from werkzeug.exceptions import HTTPException
 
 from . import __version__, redact
+from .accounts import AccountService
 from .ai_keys import KEY_RE, KeyChecker, default_checker, mask
 from .brief import brief_sections, build_brief, fallback_brief, readme_about
 from .config import ROOT, Settings, enable_system_certificates, load_settings
@@ -52,12 +54,15 @@ _DEVICE_RE = re.compile(r"^[A-Za-z0-9_\-]{30,100}$")
 DEVICE_COOKIE = "pragent_device"
 # Reachable without signing in. Every other /api/ route needs a live session.
 _PUBLIC_ENDPOINTS = {"health", "config", "get_session", "sign_in", "resume_session", "sign_out", "list_profiles",
-                     "forget_profile"}
+                     "forget_profile", "delete_account"}   # delete_account checks the session or a GitHub token itself
 # How many not-yet-configured models "Find working models" tries per provider (each try is one real request).
 DISCOVER_LIMITS = {"freeai": 4, "nvidia": 6, "groq": 5, "openrouter": 6, "sambanova": 3}
 CHECK_CACHE_SECONDS = 600       # a key that was just checked is not checked again on Save
 CHECKS_PER_MINUTE = 12          # key checks one session may run per minute
 REPO_ACCESS_SECONDS = 300       # how long a confirmed "this user can read this repository" is trusted
+LLM_CACHE_DAYS = 30             # cached AI answers older than this are deleted
+CACHE_PRUNE_SECONDS = 6 * 3600  # how often a running server deletes them
+MAX_BRIEFS = 200                # repository briefs kept in memory (per user, newest first)
 AI_REQUIREMENT = ("Add at least one AI provider key. FreeAI is recommended: its free routes can handle every AI "
                   "step on their own. Other providers are optional backups.")
 
@@ -105,11 +110,18 @@ def housekeeping(store: Store, vault: Vault, settings: Settings) -> None:
     vault.retire_legacy_key()
     cutoff = (datetime.now(timezone.utc) - timedelta(days=settings.remember_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
     store.prune_devices(cutoff)
+    prune_cache(store)
+    store.prune_orphan_repos()
     saved = store.count_credentials()
     if vault.created and saved:
         log.warning("A new encryption key was created, but %d credential(s) saved earlier exist. They were encrypted "
                     "with a different key and cannot be read; their owners will be asked to enter them again. "
                     "(Did the key folder or PRAGENT_KEY_DIR change?)", saved)
+
+
+def prune_cache(store: Store) -> int:
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=LLM_CACHE_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return store.prune_cache(cutoff)
 
 
 def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClient] = None, llm: Any = _AUTO,
@@ -137,9 +149,19 @@ def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClien
                       start=start_jobs)
     sessions = SessionStore(settings.session_idle_minutes * 60, settings.session_max_hours * 3600, clock=clock,
                             on_end=lambda s: jobs.cancel_where(sid=s.sid))
-    briefs: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    briefs: "OrderedDict[Tuple[int, str, str], Dict[str, Any]]" = OrderedDict()   # (profile, repo, pushed_at)
     brief_lock = threading.Lock()
     swept = [clock()]
+    pruned = [clock()]
+
+    def forget_briefs(pid: int) -> int:
+        with brief_lock:
+            gone = [k for k in briefs if k[0] == pid]
+            for k in gone:
+                briefs.pop(k, None)
+        return len(gone)
+
+    accounts = AccountService(store, jobs, sessions, forget_memory=forget_briefs)
     housekeeping(store, vault, settings)
 
     app = Flask(__name__, static_folder=None)
@@ -147,6 +169,7 @@ def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClien
     # A fresh key on every start: restarting PRAgent ends every session (session-only credentials are forgotten).
     app.secret_key = secrets.token_hex(32)
     app.config.update(PRAGENT_JOBS=jobs, PRAGENT_SESSIONS=sessions, PRAGENT_STORE=store, PRAGENT_VAULT=vault,
+                      PRAGENT_ACCOUNTS=accounts,
                       SESSION_COOKIE_NAME="pragent_session", SESSION_COOKIE_HTTPONLY=True,
                       SESSION_COOKIE_SAMESITE="Strict", SESSION_COOKIE_SECURE=settings.secure_cookies)
 
@@ -209,6 +232,12 @@ def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClien
         if now - swept[0] > 60:
             swept[0] = now
             sessions.sweep()
+        if now - pruned[0] > CACHE_PRUNE_SECONDS:
+            pruned[0] = now
+            try:
+                prune_cache(store)
+            except sqlite3.Error as exc:
+                log.warning("Could not prune the AI answer cache: %s", exc)
         sid = session.get("sid")
         if sid:
             sess = sessions.get(sid)
@@ -343,7 +372,7 @@ def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClien
             keys = secret_keys(sess, info, use)
             if keys or keyless:
                 health = Health(on_auth_failure=lambda provider, message: key_rejected(sess, provider, message))
-                built = build_pools(settings, cache=store, health=health, keys=keys)
+                built = build_pools(settings, cache=store.cache_for(sess.profile_id), health=health, keys=keys)
                 pools = built if built.master is not None else None
         with sess.lock:
             sess.pools = (digest, pools)
@@ -507,7 +536,7 @@ def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClien
                 for r in (ruleset.rules if ruleset else [])]
 
     def review_payload(row: Dict[str, Any], check_stale: bool = True) -> Dict[str, Any]:
-        result = finalize(row["result"], store.dismissals(row["repo"]))
+        result = finalize(row["result"], store.dismissals(row["repo"], profile_id()))
         result.pop("all_findings", None)
         current_head, stale = None, None
         if check_stale:
@@ -525,7 +554,7 @@ def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClien
         return finalize(result, dismissed)["verdict"]
 
     def ensure_repo_access(repo: str) -> None:
-        """Stored reviews are shared per repository; only users whose token can read the repository see them."""
+        """A stored review is shown only while the user's token can still read its repository."""
         sess, key, now = current(), repo.lower(), clock()
         with sess.lock:
             seen = sess.repo_access.get(key)
@@ -542,7 +571,7 @@ def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClien
             sess.repo_access[key] = now
 
     def get_review_row(review_id: int) -> Dict[str, Any]:
-        row = store.get_review(review_id)
+        row = store.get_review(review_id, profile_id())   # only the user's own reviews
         if row is None:
             raise ApiError(404, "review_not_found", f"Review {review_id} does not exist.")
         ensure_repo_access(row["repo"])
@@ -838,13 +867,56 @@ def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClien
 
     @app.delete("/api/v1/account")
     def delete_account():
-        pid = profile_id()
-        jobs.cancel_where(owner=pid)
-        sessions.end_profile(pid)
-        store.delete_profile(pid)
-        session.clear()
-        log.info("Profile %s deleted itself and all saved credentials", pid)
-        return "", 204
+        """Permanently delete an account and everything stored for it (the one endpoint behind both the sign-up
+        page and My Account). Proof of ownership: the signed-in session, or, from the sign-up page, the
+        account's GitHub token (verified with GitHub). Body: {"confirm": "DELETE", "token"?, "profile_id"?}."""
+        body = _body()
+        if body.get("confirm") != "DELETE":
+            raise ApiError(400, "confirmation_required", "Type DELETE to confirm that the account and all its data "
+                                                         "should be permanently deleted.")
+        wanted = body.get("profile_id")
+        if wanted is not None and (not isinstance(wanted, int) or isinstance(wanted, bool)):
+            raise ApiError(400, "invalid_profile", "profile_id must be a number.")
+        token = str(body.get("token") or "").strip()
+        if token:
+            pid = owner_of_token(token)
+        elif g.sess is not None:
+            pid = profile_id()
+        elif g.expired:
+            raise ApiError(401, "session_expired", "Your session has ended. Sign in again, or enter the account's "
+                                                   "GitHub token, to delete the account.")
+        else:
+            raise ApiError(401, "login_required", "Sign in, or enter the account's GitHub token, to delete it.")
+        if wanted is not None and wanted != pid:
+            raise ApiError(403, "forbidden", "You can only delete your own account: this GitHub token or session "
+                                             "belongs to a different profile.")
+        try:
+            report = accounts.delete(pid)
+        except sqlite3.Error as exc:
+            log.error("Deleting account %s failed; nothing was deleted (%s)", pid, type(exc).__name__)
+            raise ApiError(503, "deletion_failed", "The account could not be deleted because PRAgent could not "
+                                                   "write its database. Nothing was deleted. Please try again.")
+        if session.get("profile_id") == pid:
+            session.clear()
+        return jsonify({"deleted": True, "removed": report.removed, "warnings": report.warnings})
+
+    def owner_of_token(token: str) -> int:
+        """The profile owned by the GitHub account behind this token (GitHub confirms the token is valid)."""
+        if not _TOKEN_RE.match(token):
+            raise ApiError(400, "invalid_token", "That does not look like a GitHub token. Paste the personal access "
+                                                 "token of the account you want to delete.")
+        try:
+            user = github_factory(token).get_user()
+        except GitHubError as exc:
+            if exc.status == 401:
+                raise ApiError(400, "invalid_token", "GitHub rejected this token. Check that it was copied completely "
+                                                     "and has not expired or been revoked.")
+            raise
+        profile = store.get_profile_by_login(user.get("login") or "") if user.get("login") else None
+        if profile is None:
+            raise ApiError(404, "profile_not_found", "There is no PRAgent account for the GitHub user of this token "
+                                                     "(it may already be deleted).")
+        return int(profile["id"])
 
     # ------------------------------------------------------------------ sign in / sessions
     @app.get("/api/v1/session")
@@ -999,7 +1071,7 @@ def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClien
             count = len(rules["ruleset"].rules) if rules["ruleset"] else 0
             store.upsert_repo(name, rules["status"], rules["message"], branch or "", info["description"], count)
         ai_ready = ai_for(current()) is not None
-        key = (name.lower(), info.get("pushed_at") or "")
+        key = (profile_id(), name.lower(), info.get("pushed_at") or "")
         with brief_lock:
             cached = briefs.get(key)
         if cached:
@@ -1022,9 +1094,10 @@ def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClien
         name = _repo_name(owner, repo)
         info = gh().get_repo(name)
         name = info["full_name"] or name
-        key = (name.lower(), info.get("pushed_at") or "")
+        key = (profile_id(), name.lower(), info.get("pushed_at") or "")
         with brief_lock:
             if key in briefs:
+                briefs.move_to_end(key)
                 return jsonify(briefs[key])
         pools = ai_for(current())
         writer = (pools.workers or pools.master) if pools is not None else None
@@ -1045,6 +1118,8 @@ def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClien
         if source == "llm":
             with brief_lock:
                 briefs[key] = payload
+                while len(briefs) > MAX_BRIEFS:
+                    briefs.popitem(last=False)
         return jsonify(payload)
 
     @app.get("/api/v1/repos/<owner>/<repo>/branches")
@@ -1056,8 +1131,8 @@ def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClien
     def pulls(owner: str, repo: str):
         name = _repo_name(owner, repo)
         open_pulls = gh().list_open_pulls(name)
-        latest = store.latest_reviews_by_pr(name)
-        dismissed = store.dismissals(name)
+        latest = store.latest_reviews_by_pr(name, profile_id())
+        dismissed = store.dismissals(name, profile_id())
         running = jobs.active_numbers(name, owner=profile_id())
         out = []
         for p in open_pulls:
@@ -1088,10 +1163,10 @@ def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClien
             commits = gh().list_pull_commits(name, number)
         except GitHubError:
             commits = []
-        latest = store.latest_review(name, number)
+        latest = store.latest_review(name, number, profile_id())
         latest_info = None
         if latest:
-            verdict = verdict_of(latest["result"], store.dismissals(name))
+            verdict = verdict_of(latest["result"], store.dismissals(name, profile_id()))
             latest_info = {"id": latest["id"], "head_sha": latest["head_sha"], "created_at": latest["created_at"],
                            "stale": latest["head_sha"] != pull["head_sha"],
                            "verdict": verdict["code"], "verdict_label": verdict["label"]}
@@ -1111,7 +1186,7 @@ def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClien
                                                      "AI Models page to run reviews.")
         job = jobs.submit(name, number, force=force, owner=profile_id(), sid=sess.sid,
                           deps=Deps(gh=gh(), llm=pools.master, store=store, settings=settings,
-                                    workers=pools.workers or pools.master))
+                                    workers=pools.workers or pools.master, owner=profile_id()))
         return jsonify({"job_id": job.id, "status": job.status}), 202
 
     # ------------------------------------------------------------------ jobs and reviews
@@ -1139,14 +1214,15 @@ def create_app(settings: Optional[Settings] = None, github: Optional[GitHubClien
         body = _body()
         finding = find_finding(row, str(body.get("fingerprint") or ""))
         reason = str(body.get("reason") or "").strip()[:500]
-        store.add_dismissal(row["repo"], finding["rule_id"], finding["path"], finding["quote_hash"], reason)
+        store.add_dismissal(row["repo"], finding["rule_id"], finding["path"], finding["quote_hash"], reason,
+                            profile_id=profile_id())
         return jsonify(review_payload(row, check_stale=False))
 
     @app.post("/api/v1/reviews/<int:review_id>/findings/undismiss")
     def undismiss(review_id: int):
         row = get_review_row(review_id)
         finding = find_finding(row, str(_body().get("fingerprint") or ""))
-        store.remove_dismissal(row["repo"], finding["rule_id"], finding["quote_hash"])
+        store.remove_dismissal(row["repo"], finding["rule_id"], finding["quote_hash"], profile_id())
         return jsonify(review_payload(row, check_stale=False))
 
     @app.post("/api/v1/reviews/<int:review_id>/decision")

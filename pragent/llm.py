@@ -862,14 +862,17 @@ class ModelPool(LLMClient):
         self._on_event: Optional[Callable[[str, str], None]] = None
         self._should_stop: Optional[Callable[[], Optional[str]]] = None
         self._deadline: Optional[float] = None
+        self._use_cache = True
 
     def bind(self, on_event: Optional[Callable[[str, str], None]] = None,
              should_stop: Optional[Callable[[], Optional[str]]] = None,
-             deadline: Optional[float] = None, rotate: int = 0) -> "ModelPool":
+             deadline: Optional[float] = None, rotate: int = 0, use_cache: bool = True) -> "ModelPool":
         """A per-review view. `rotate` starts the failover order at another model, so parallel workers spread
-        their load over several models instead of all queueing on the first one."""
+        their load over several models instead of all queueing on the first one. use_cache=False (a forced re-run)
+        asks every model again; the fresh answers still replace the cached ones."""
         view = copy.copy(self)
         view._on_event, view._should_stop, view._deadline = on_event, should_stop, deadline
+        view._use_cache = use_cache
         if rotate and len(self.clients) > 1:
             k = rotate % len(self.clients)
             view.clients = self.clients[k:] + self.clients[:k]
@@ -969,6 +972,7 @@ class ModelPool(LLMClient):
             tokens = messages_tokens(messages) + min(int(max_tokens or 1024), 1024)
             client.gate.acquire(tokens, min(self.wait_cap, 5.0), self._sleep, client.label)
         return client.send(messages, purpose=purpose, max_tokens=max_tokens, timeout=timeout,
+                           use_cache=self._use_cache,
                            should_stop=self._stop_reason if (self._should_stop or self._deadline) else None)
 
     def _run(self, messages: Messages, purpose: str, max_tokens: Optional[int], want_json: bool):

@@ -1,7 +1,9 @@
 // Sign-in page: continue as a profile this browser remembers, or sign in with a name and a GitHub token.
-// Saving the token is the user's explicit choice; nothing is preselected.
+// Saving the token is the user's explicit choice; nothing is preselected. An account can also be deleted from here
+// (with its GitHub token as proof), through the same dialog and server endpoint as My Account.
 import { endpoints } from "../api.js";
 import { h, replace, alertBox, errorBox, loading, relTime, extLink, avatar, storageChoice } from "../dom.js";
+import { confirmAccountDeletion } from "../deleteAccount.js";
 
 const RESUME_NEEDS_TOKEN = new Set(["token_expired", "token_required"]);
 
@@ -20,12 +22,12 @@ function hero() {
     h("p", { class: "login-foot" }, "PRAgent only reads from GitHub; it never posts or merges anything. Your token and AI keys are used only for your own sessions."));
 }
 
-export function renderLogin(root, { onSignedIn, notice }) {
+export function renderLogin(root, { onSignedIn, notice, noticeKind = "info" }) {
   const card = h("div", { class: "login-card" });
   replace(root, h("div", { class: "login-wrap" }, hero(), h("main", { class: "login-panel" }, card)));
   document.title = "Sign in · PRAgent";
   let data = { profiles: [], vault_available: true };
-  const noticeBox = (kind = "info") => (notice ? alertBox(kind, null, h("span", { text: notice })) : null);
+  const noticeBox = () => (notice ? alertBox(noticeKind, null, h("span", { text: notice })) : null);
 
   async function load(message) {
     replace(card, loading("Loading…"));
@@ -51,7 +53,9 @@ export function renderLogin(root, { onSignedIn, notice }) {
         h("span", { class: "profile-go", "aria-hidden": "true" }, "→"));
       const forget = h("button", { class: "btn ghost sm", type: "button", title: `Remove ${p.name} from this browser`,
         "aria-label": `Remove ${p.name} from this browser`, onclick: () => forgetProfile(p, forget, status) }, "Remove");
-      return h("li", { class: "profile-item" }, go, forget);
+      const remove = h("button", { class: "btn ghost sm danger-text", type: "button", title: `Permanently delete ${p.name}'s account`,
+        "aria-label": `Permanently delete ${p.name}'s account`, onclick: () => deleteAccount(p) }, "Delete");
+      return h("li", { class: "profile-item" }, go, forget, remove);
     });
     replace(card,
       h("h2", {}, "Welcome back"),
@@ -61,6 +65,15 @@ export function renderLogin(root, { onSignedIn, notice }) {
       h("div", { class: "divider" }, "or"),
       h("button", { class: "btn secondary block", type: "button", onclick: () => drawForm({}) }, "+ Sign in with another account"));
     card.querySelector(".profile-btn")?.focus();
+  }
+
+  // Deleting needs the account's GitHub token: being listed on this browser is not proof of owning the account.
+  function deleteAccount(profile) {
+    confirmAccountDeletion(profile, {
+      askToken: true,
+      onDeleted: () => load(alertBox("ok", null, h("span", { text:
+        `${profile ? `The account of ${profile.name} (@${profile.github_login})` : "The account"} and all of its data were permanently deleted.` }))),
+    });
   }
 
   async function resume(profile, button, status) {
@@ -89,7 +102,7 @@ export function renderLogin(root, { onSignedIn, notice }) {
   }
 
   async function forgetProfile(profile, button, status) {
-    if (!confirm(`Remove ${profile.name} (@${profile.github_login}) from this browser's list?\n\nThis only affects this browser. To delete the account and everything saved for it, sign in and use Privacy & saved data.`)) return;
+    if (!confirm(`Remove ${profile.name} (@${profile.github_login}) from this browser's list?\n\nThis only affects this browser; the account and its data stay on the server. To delete the account and everything saved for it, use Delete instead.`)) return;
     button.disabled = true;
     try {
       await endpoints.forgetProfile(profile.id);
@@ -160,7 +173,9 @@ export function renderLogin(root, { onSignedIn, notice }) {
       h("p", { class: "sub" }, "Your name is shown in the app. The token lets PRAgent read your repositories and pull requests."),
       message,
       form,
-      data.profiles.length ? h("button", { class: "btn ghost mt", type: "button", onclick: () => drawProfiles(null) }, "← Back to profiles") : null);
+      data.profiles.length ? h("button", { class: "btn ghost mt", type: "button", onclick: () => drawProfiles(null) }, "← Back to profiles") : null,
+      h("p", { class: "login-delete" }, h("button", { class: "btn ghost sm danger-text", type: "button", onclick: () => deleteAccount(null) },
+        "Delete an account permanently…")));
     (name ? tokenInput : nameInput).focus();
   }
 

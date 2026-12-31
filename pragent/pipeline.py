@@ -80,6 +80,7 @@ class Deps:
     store: Store
     settings: Settings
     workers: Optional[LLMClient] = None    # check the rules; the master stands in when not set
+    owner: Optional[int] = None            # profile the review belongs to (None: tests, evaluation)
 
     @property
     def worker_llm(self) -> Optional[LLMClient]:
@@ -204,7 +205,7 @@ class _Review:
     def _bind(self, client: Optional[LLMClient], rotate: int = 0) -> Optional[LLMClient]:
         if isinstance(client, ModelPool):
             return client.bind(on_event=self._on_pool_event, should_stop=self.stop_code, deadline=self.deadline,
-                               rotate=rotate)
+                               rotate=rotate, use_cache=not self.force)
         return client
 
     def publish(self, key: str, value: Any) -> None:
@@ -246,7 +247,8 @@ class _Review:
                               "no RULES.yaml" if self.rules_status == "missing" else "RULES.yaml is invalid")
                 tracer.say(f"Read PR #{self.number}: {len(self.files)} changed file(s), {rules_word}.")
                 if not self.force:
-                    cached = self.store.find_review(self.repo, self.number, self.head_sha, self.r_hash)
+                    cached = self.store.find_review(self.repo, self.number, self.head_sha, self.r_hash,
+                                                    profile_id=self.deps.owner)
                     result = (cached or {}).get("result") or {}
                     if cached and result.get("config_sig") == self.sig and result.get("complete"):
                         tracer.say("Nothing changed since the last review (same commit, rules and models): "
@@ -542,7 +544,7 @@ class _Review:
             self.tracer.note("Full file contents unavailable for " + ", ".join(unreadable)
                              + "; findings were verified against the diff only.")
         return verify(raw, GateInput(self.ruleset, self.file_ctxs, self.head_lines, self.base_lines,
-                                     set(self.store.dismissals(self.repo))))
+                                     set(self.store.dismissals(self.repo, self.deps.owner))))
 
     def _judge(self) -> None:
         tracer = self.tracer
@@ -655,8 +657,7 @@ class _Review:
                 entry.update(status="not_checked", error_code=error[0],
                              reason=f"Only part of the files were checked ({_reason(error[0])}).")
             elif state and state["status"] == "fail":
-                entry.update(status="passed", reason="The possible problems found were not confirmed on a "
-                                                     "second look.")
+                entry.update(self._unconfirmed_failure(rid))
             elif state:
                 entry.update(status={"pass": "passed"}.get(state["status"], state["status"]),
                              reason=state["reason"])
@@ -673,6 +674,44 @@ class _Review:
             else:
                 entry.update(status="not_checked", error_code="agent_no_answer", reason=f"{_title('agent_no_answer')}.")
         return out
+
+    # Drops that prove the AI's problem is not this PR's: the rule passes. Anything else needs a person.
+    _HARMLESS_DROPS = {"rule_not_for_path": "the rule does not cover that file",
+                       "not_introduced": "the code already existed before this PR",
+                       "unknown_rule": "it named a rule that does not exist",
+                       "duplicate": "it repeated another finding"}
+
+    @classmethod
+    def _harmless(cls, drop: Dict[str, Any]) -> Optional[str]:
+        if drop.get("reason") == "line_not_added" and drop.get("unchanged"):
+            return "the code it quoted is existing code this PR did not change"
+        return cls._HARMLESS_DROPS.get(drop.get("reason", ""))
+
+    def _unconfirmed_failure(self, rid: str) -> Dict[str, Any]:
+        """The AI said the rule fails, but none of its findings survived. That is only a pass when every finding
+        was shown to be out of scope; when the evidence check could not place a finding on the diff, or the lead
+        model rejected it, a person has to look (the rule is 'uncertain', never silently 'passed')."""
+        drops = [d for d in self.dropped if d.get("rule_id") == rid]
+        harmless = [self._harmless(d) for d in drops]
+        if drops and all(harmless):
+            return {"status": "passed", "reason": "The possible problem the AI found is not part of this PR ("
+                                                  + "; ".join(sorted(set(harmless))) + ")."}
+        if not drops:
+            return {"status": "uncertain", "reason": "The AI said this rule fails but did not point to a line "
+                                                     "that could be checked. Please check it yourself."}
+        rejected = [d for d in drops if d.get("reason") == "judge_rejected"]
+        unplaced = [d for d, ok in zip(drops, harmless) if not ok and d.get("reason") != "judge_rejected"]
+        parts = []
+        if unplaced:
+            parts.append(f"{len(unplaced)} could not be matched to the changed lines")
+        if rejected:
+            parts.append(f"{len(rejected)} {'was' if len(rejected) == 1 else 'were'} rejected by the lead model")
+        first = (unplaced or rejected)[0]
+        where = f"{first.get('path')}:{first.get('line')}"
+        why = first.get("detail") or first.get("reason_text") or ""
+        return {"status": "uncertain",
+                "reason": f"The AI said this rule fails, but its finding(s) were not confirmed ({' and '.join(parts)}"
+                          f"; e.g. {where}{' - ' + why if why else ''}). Please check it yourself."}
 
     def review_errors(self, results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Why some rules were not checked, grouped by cause (one card per cause in the UI)."""
@@ -728,11 +767,14 @@ class _Review:
                 "config_sig": self.sig,
                 "complete": complete,
             }
-            final = finalize(result, self.store.dismissals(self.repo))
+            final = finalize(result, self.store.dismissals(self.repo, self.deps.owner))
             tracer.detail(final["verdict"]["label"])
             tracer.say(f"Verdict: {final['verdict']['label']}.")
             result["trace"] = tracer.snapshot()
-            review_id = self.store.save_review(self.repo, self.number, self.head_sha, self.r_hash, "done", result)
+            review_id = self.store.save_review(self.repo, self.number, self.head_sha, self.r_hash, "done", result,
+                                               profile_id=self.deps.owner)
+            if review_id is None:   # the account was deleted while the review ran: nothing may be kept
+                raise PipelineError("cancelled", "The review was cancelled.", 499)
         result["trace"] = tracer.snapshot()
         self.store.update_review_result(review_id, result)
         return review_id

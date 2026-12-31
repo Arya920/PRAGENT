@@ -59,7 +59,7 @@ Developers who want to run from source: see [docs/DEVELOPER.md](docs/DEVELOPER.m
    - **Use it for this session only.** The token stays in memory. It is forgotten when you sign out, after
      a period of inactivity, or when PRAgent stops.
 
-   You can change your mind later under the account menu (top-right) → **Privacy & saved data**.
+   You can change your mind later under the account menu (top-right) → **My Account**.
 3. **Add an AI key (for the AI features).** Without one you can still sign in, add repositories, and see
    their pull requests, rules, and each PR's facts (files and lines changed, commits). The AI parts need at
    least one AI provider key: the plain-English summaries, the project brief, and the rule review. PRAgent
@@ -79,8 +79,7 @@ Developers who want to run from source: see [docs/DEVELOPER.md](docs/DEVELOPER.m
    reviews more reliable, because PRAgent switches provider when one is busy.
 
 Each person uses their own token and keys. One user can never see or use another user's credentials.
-Saved repositories are per user. Reviews of a repository are shared with other users who can access that
-repository on GitHub.
+Saved repositories, reviews, decisions and cached AI answers are per user.
 
 ## Your data
 
@@ -92,7 +91,11 @@ repository on GitHub.
 - Saved tokens and keys are encrypted with that key. The key is stored apart from the database on purpose.
 - If the key is lost, saved credentials cannot be read anymore. PRAgent then simply asks each person for
   their token and keys again; nothing else is lost.
-- **Delete everything about you:** account menu → **Privacy & saved data** → **Delete account…**.
+- **Delete everything about you:** account menu → **My Account** → **Delete Account**, type `DELETE`, then
+  **Permanently Delete Account**. From the sign-in page, use **Delete** next to your profile (or *Delete an
+  account permanently…*) and enter your GitHub token. This removes your profile, saved GitHub token, AI
+  keys, saved repositories, reviews, decisions, cached AI answers and review activity. Signing up again
+  starts with an empty account. (*Remove* only forgets the profile on that browser.)
 
 ### Back up
 

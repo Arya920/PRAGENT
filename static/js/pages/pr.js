@@ -584,6 +584,11 @@ export function renderPull(view, ctx, fullName, number) {
     const steps = t.steps || [];
     const notes = steps.flatMap((s) => (s.notes || []).map((n) => `${s.label}: ${n}`)).concat(plan.notes || []);
     const dropped = r.dropped || [];
+    const gateDrops = dropped.filter((d) => d.reason !== "judge_rejected");
+    const rejected = dropped.filter((d) => d.reason === "judge_rejected");
+    const dropItem = (d) => h("li", {},
+      h("div", {}, h("span", { class: "rule-chip" }, d.rule_id), " ", h("span", { class: "mono small" }, d.line ? `${d.path}:${d.line}` : d.path)),
+      h("div", { class: "small" }, d.reason_text, d.detail ? h("span", { class: "muted" }, ` · ${d.detail}`) : null));
     const c = r.counts || {};
     const planText = { master: "Made by the lead model", fallback: "Simple plan (the lead model was not available)" }[plan.source] || "No AI plan";
     return h("details", { class: "panel tech" },
@@ -596,7 +601,7 @@ export function renderPull(view, ctx, fullName, number) {
               (x.rules || []).map((id) => h("span", { class: "rule-chip" }, id)), h("span", { class: "muted small" }, ` in ${(x.files || []).join(", ")}`))))
             : "None"),
           plan.retried ? [h("dt", {}, "Retried"), h("dd", {}, `${fmtNum(plan.retried.count)} unfinished task(s) on ${plan.retried.on}`)] : null,
-          h("dt", {}, "Findings"), h("dd", {}, `${fmtNum(c.raw || 0)} raised (${fmtNum(c.check_raw || 0)} by automatic checks, ${fmtNum(c.ai_raw || 0)} by AI); ${fmtNum(dropped.length)} dropped by the evidence check; ${fmtNum((c.verified || 0) + (c.suppressed || 0))} kept after the lead model's double-check.`),
+          h("dt", {}, "Findings"), h("dd", {}, `${fmtNum(c.raw || 0)} raised (${fmtNum(c.check_raw || 0)} by automatic checks, ${fmtNum(c.ai_raw || 0)} by AI); ${fmtNum(gateDrops.length)} dropped by the evidence check; ${fmtNum(rejected.length)} rejected by the lead model on a second look; ${fmtNum((c.verified || 0) + (c.suppressed || 0))} kept.`),
           h("dt", {}, "Rules"), h("dd", {}, `RULES.yaml on ${r.pr ? r.pr.base_ref : "the base branch"} · version `, h("span", { class: "mono" }, String(r.rules_hash || "").slice(0, 12))),
           h("dt", {}, "Compared with"), h("dd", {}, "merge base ", h("span", { class: "mono" }, shortSha(r.merge_base)))),
         (r.switches || []).length ? [h("div", { class: "mini-title" }, "Model switches"), h("ul", { class: "bullets" }, r.switches.map((s) => h("li", {}, s)))] : null,
@@ -606,10 +611,10 @@ export function renderPull(view, ctx, fullName, number) {
             h("details", {}, h("summary", {}, x.task ? h("span", { class: "th-id" }, x.task) : null, h("code", { class: "ev-fn" }, x.tool), " ",
               h("span", { class: "muted small mono" }, Object.entries(x.args || {}).map(([k, v]) => `${k}=${v}`).join(", "))),
             h("pre", { class: "detail-pre" }, x.result_preview || "(no output)")))))] : null,
-        dropped.length ? [h("div", { class: "mini-title" }, `Dropped by the evidence check (${dropped.length})`),
-          h("ul", { class: "drop-list" }, dropped.map((d) => h("li", {},
-            h("div", {}, h("span", { class: "rule-chip" }, d.rule_id), " ", h("span", { class: "mono small" }, d.line ? `${d.path}:${d.line}` : d.path)),
-            h("div", { class: "small" }, d.reason_text, d.detail ? h("span", { class: "muted" }, ` · ${d.detail}`) : null))))] : null,
+        gateDrops.length ? [h("div", { class: "mini-title" }, `Dropped by the evidence check (${gateDrops.length})`),
+          h("ul", { class: "drop-list" }, gateDrops.map(dropItem))] : null,
+        rejected.length ? [h("div", { class: "mini-title" }, `Rejected by the lead model on a second look (${rejected.length})`),
+          h("ul", { class: "drop-list" }, rejected.map(dropItem))] : null,
         (r.reanchored || []).length ? [h("div", { class: "mini-title" }, "Line numbers corrected"),
           h("ul", { class: "bullets" }, r.reanchored.map((x) => h("li", {}, `${x.rule_id} in ${x.path}: line ${x.from} → ${x.to} (matched by the quoted code)`)))] : null));
   }

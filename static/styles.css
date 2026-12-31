@@ -199,6 +199,9 @@ code, pre, .mono { font-family: var(--mono); font-size: 12.6px; }
 .btn.danger:hover { background: var(--crit-bg); }
 .btn.danger-text { color: var(--crit); }
 .btn.danger-text:hover { background: var(--crit-bg); color: var(--crit); }
+.btn.danger-solid { background: var(--crit); border-color: var(--crit); color: #fff; box-shadow: none; }
+.btn.danger-solid:hover { background: var(--crit); border-color: var(--crit); filter: brightness(.92); }
+.btn.danger-solid:disabled:hover { filter: none; }
 .btn.sm { padding: 5px 11px; font-size: 12.5px; border-radius: 8px; }
 .btn.block { width: 100%; padding: 11px 14px; font-size: 14px; margin-top: 0; }
 input[type=text], input[type=search], input[type=password], select, textarea {
@@ -857,6 +860,7 @@ details.more .feed { margin-top: 10px; }
 .login-card form .btn.block { margin-top: 6px; }
 .profile-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
 .profile-item { display: flex; align-items: center; gap: 6px; }
+.login-delete { margin: 14px 0 0; text-align: center; }
 .profile-btn {
   flex: 1; min-width: 0; display: flex; align-items: center; gap: 12px; text-align: left; font: inherit; color: var(--text); cursor: pointer;
   background: #fff; border: 1px solid var(--border-strong); border-radius: 12px; padding: 12px 14px; transition: border-color .15s, background .15s, transform .15s;
@@ -889,7 +893,7 @@ dialog.modal.bad .modal-icon { color: var(--crit); background: var(--crit-bg); b
 .modal-col.yes h3 { color: var(--ok); }
 .modal-col.no h3 { color: var(--crit); }
 .modal-col ul { margin: 0; padding-left: 18px; font-size: 13px; }
-.modal-actions { display: flex; justify-content: flex-end; gap: 8px; padding: 18px 26px 24px; }
+.modal-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; padding: 18px 26px 24px; }
 
 /* ---------- secrets and consent ---------- */
 .secret-input { position: relative; display: flex; }

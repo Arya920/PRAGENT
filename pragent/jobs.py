@@ -42,6 +42,7 @@ class Job:
         self.error: Optional[Dict[str, Any]] = None
         self.partial: Dict[str, Any] = {}
         self.cancel_requested = False
+        self.purge = False      # the owner's account was deleted: forget the job once it stops
 
     def should_stop(self) -> Optional[str]:
         return "cancelled" if self.cancel_requested else None
@@ -94,7 +95,7 @@ class JobManager:
             deps = deps or self._deps_factory()
             tracer = Tracer(uuid.uuid4().hex[:12], store=deps.store,
                             model=deps.llm.label if deps.llm else "none",
-                            provider=deps.llm.provider if deps.llm else "none")
+                            provider=deps.llm.provider if deps.llm else "none", owner=owner)
             job = Job(repo, number, force, tracer, deps, owner=owner, sid=sid)
             self._jobs[job.id] = job
             while len(self._jobs) > MAX_KEPT_JOBS:
@@ -144,6 +145,22 @@ class JobManager:
                     self._cancel_locked(job)
                     stopped += 1
         return stopped
+
+    def purge_owner(self, owner: int) -> int:
+        """Account deleted: stop the profile's unfinished jobs and forget all of its jobs, including their
+        in-memory activity and partial results. A running job is forgotten as soon as it stops."""
+        removed = 0
+        with self._lock:
+            for job_id, job in list(self._jobs.items()):
+                if job.owner != owner:
+                    continue
+                self._cancel_locked(job)
+                if job.status == "running":
+                    job.purge = True
+                else:
+                    self._jobs.pop(job_id, None)
+                removed += 1
+        return removed
 
     @staticmethod
     def _cancel_locked(job: Job) -> None:
@@ -196,21 +213,25 @@ class JobManager:
         job.status = "running"
         job.started_at = job.started_at or now_iso()
         job.tracer.event("job", {"status": "running", "repo": job.repo, "pr": job.number, "force": job.force})
+        status = "failed"
         try:
             deps = job.deps or self._deps_factory()
             job.review_id = self._runner(deps, job.repo, job.number, job.tracer, force=job.force,
                                          on_partial=lambda p: job.partial.update(p), should_stop=job.should_stop)
-            job.status = "done"
+            status = "done"
         except PipelineError as exc:
             job.error = describe(exc.code, exc.message)
-            job.status = "cancelled" if exc.code == "cancelled" else "failed"
-            if job.status == "failed":
+            status = "cancelled" if exc.code == "cancelled" else "failed"
+            if status == "failed":
                 job.tracer.say(f"The review stopped: {job.error['title']}.", "error")
         except Exception as exc:  # never leak internals to the UI
             log.exception("review job %s failed", job.id)
             job.error = describe("internal_error", type(exc).__name__)
-            job.status = "failed"
         finally:
-            job.finished_at = now_iso()
             job.deps = None   # drop the user's GitHub client and AI keys as soon as the review is over
-            job.tracer.event("job", {"status": job.status, "review_id": job.review_id, "error": job.error})
+            job.tracer.event("job", {"status": status, "review_id": job.review_id, "error": job.error})
+            job.finished_at = now_iso()
+            job.status = status   # published last: whoever sees the final status also sees the complete record
+            if job.purge:
+                with self._lock:
+                    self._jobs.pop(job.id, None)

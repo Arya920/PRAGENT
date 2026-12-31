@@ -486,8 +486,11 @@ def test_users_see_only_their_own_jobs_and_decisions(app, client, github_factory
     add_key(priya, save=False)
     assert priya.get(f"/api/v1/jobs/{job['job_id']}").json["error"]["code"] == "job_not_found"
     assert priya.post(f"/api/v1/jobs/{job['job_id']}/cancel").status_code == 404
-    shared = priya.get(f"/api/v1/reviews/{review_id}")
-    assert shared.status_code == 200 and shared.json["decision"] is None      # reviews are per repository
+    hidden_from_priya = priya.get(f"/api/v1/reviews/{review_id}")             # reviews belong to who ran them
+    assert hidden_from_priya.status_code == 404 and hidden_from_priya.json["error"]["code"] == "review_not_found"
+    assert priya.post(f"/api/v1/reviews/{review_id}/decision",
+                      json={"decision": "approve", "comment": ""}).status_code == 404
+    assert {p["number"]: p for p in priya.get(f"{BASE}/pulls").json["pulls"]}[1]["review"] is None
     assert client.get(f"/api/v1/reviews/{review_id}").json["decision"]["decision"] == "approve"
 
     outsider = app.test_client()
@@ -524,12 +527,199 @@ def test_account_privacy_controls_and_deleting_the_account(app, client, tmp_path
     assert resaved["github_token"]["stored"] == "saved"
 
     pid = data["user"]["id"]
-    assert client.delete("/api/v1/account").status_code == 204
+    assert client.delete("/api/v1/account").json["error"]["code"] == "confirmation_required"
+    deleted = client.delete("/api/v1/account", json={"confirm": "DELETE"})
+    assert deleted.status_code == 200 and deleted.json["deleted"] is True and deleted.json["warnings"] == []
+    assert deleted.json["removed"]["profiles"] == 1 and deleted.json["removed"]["credentials"] == 2
     assert client.get("/api/v1/session").json["user"] is None
     assert client.get("/api/v1/profiles").json["profiles"] == []
     for table in ("profiles", "credentials", "devices"):
         column = "id" if table == "profiles" else "profile_id"
         assert db_exec(db, f"SELECT COUNT(*) FROM {table} WHERE {column} = ?", (pid,)) == [(0,)], table
+
+
+USER_TABLES = ("profiles", "profile_repos", "credentials", "devices", "reviews", "decisions", "dismissals",
+               "llm_cache", "events")
+NOTHING = dict.fromkeys(USER_TABLES, 0)
+
+
+def rows_of(db, pid):
+    """Rows each user-data table still holds for profile `pid`, read straight from the database file."""
+    return {t: db_exec(db, f"SELECT COUNT(*) FROM {t} WHERE {'id' if t == 'profiles' else 'profile_id'} = ?",
+                       (pid,))[0][0] for t in USER_TABLES}
+
+
+def fill_account(app, c, db):
+    """Give the signed-in account one of everything: a saved repository, a review with a decision and a
+    dismissal, the review's activity events and a cached AI answer. Returns (profile id, job)."""
+    pid = c.get("/api/v1/session").json["user"]["id"]
+    assert c.post("/api/v1/repos", json={"full_name": "Arya920/ticketdesk"}).status_code == 201
+    job = run_review(app, c, 1)
+    review = c.get(f"/api/v1/reviews/{job['review_id']}").json
+    assert c.post(f"/api/v1/reviews/{review['id']}/decision",
+                  json={"decision": "approve", "comment": "ok"}).status_code == 201
+    assert c.post(f"/api/v1/reviews/{review['id']}/findings/dismiss",
+                  json={"fingerprint": review["findings"][0]["fingerprint"], "reason": "known"}).status_code == 200
+    app.config["PRAGENT_STORE"].cache_put("prompt-digest", {"text": f"answer for {pid}"}, profile_id=pid)
+    counts = rows_of(db, pid)
+    assert all(counts.values()), counts
+    return pid, job
+
+
+def test_my_account_delete_removes_every_trace_and_ends_every_session(app, client, tmp_path):
+    db = tmp_path / "api.db"
+    pid, job = fill_account(app, client, db)
+    second_browser = app.test_client()
+    sign_in(second_browser)
+    assert second_browser.get("/api/v1/repos").status_code == 200
+
+    deleted = client.delete("/api/v1/account", json={"confirm": "DELETE", "profile_id": pid})
+    assert deleted.status_code == 200 and deleted.json["deleted"] is True and deleted.json["warnings"] == []
+    removed = deleted.json["removed"]
+    assert removed["reviews"] == 1 and removed["decisions"] == 1 and removed["dismissals"] == 1
+    assert removed["llm_cache"] == 1 and removed["events"] > 0 and removed["repos"] == 1
+    assert rows_of(db, pid) == NOTHING
+    assert app.config["PRAGENT_STORE"].owned_counts(pid) == dict.fromkeys(USER_TABLES[1:] + ("profiles",), 0)
+    assert db_exec(db, "SELECT COUNT(*) FROM repos") == [(0,)]              # nobody else had saved it
+    assert app.config["PRAGENT_JOBS"].get(job["job_id"]) is None             # in-memory activity forgotten too
+
+    assert client.get("/api/v1/session").json["user"] is None
+    assert client.get("/api/v1/profiles").json["profiles"] == []
+    elsewhere = second_browser.get("/api/v1/repos")
+    assert elsewhere.status_code == 401 and elsewhere.json["error"]["code"] == "session_expired"
+    assert second_browser.get(f"/api/v1/reviews/{job['review_id']}").status_code == 401
+    again = client.delete("/api/v1/account", json={"confirm": "DELETE"})
+    assert again.status_code == 401 and again.json["error"]["code"] == "login_required"
+
+
+def test_sign_up_page_delete_needs_the_accounts_github_token(app, client, tmp_path, revoked):
+    db = tmp_path / "api.db"
+    pid, _ = fill_account(app, client, db)
+    before = rows_of(db, pid)
+    assert client.delete("/api/v1/session").status_code == 204       # back on the sign-up page
+    page = client
+
+    def delete(**body):
+        return page.delete("/api/v1/account", json=dict({"confirm": "DELETE"}, **body))
+
+    assert page.delete("/api/v1/account", json={"token": TOKEN}).json["error"]["code"] == "confirmation_required"
+    assert delete().status_code == 401 and delete().json["error"]["code"] == "login_required"
+    assert delete(token="not-a-token").json["error"]["code"] == "invalid_token"
+    assert delete(token=TOKEN, profile_id=str(pid)).json["error"]["code"] == "invalid_profile"
+    nobody = delete(token=TOKEN2)                                      # a real GitHub user without an account
+    assert nobody.status_code == 404 and nobody.json["error"]["code"] == "profile_not_found"
+    other = delete(token=TOKEN, profile_id=pid + 1)
+    assert other.status_code == 403 and other.json["error"]["code"] == "forbidden"
+    revoked.add(TOKEN)
+    rejected = delete(token=TOKEN, profile_id=pid)
+    assert rejected.status_code == 400 and rejected.json["error"]["code"] == "invalid_token"
+    assert rows_of(db, pid) == before                                  # none of the refused attempts deleted data
+    revoked.clear()
+
+    ok = delete(token=TOKEN, profile_id=pid)
+    assert ok.status_code == 200 and ok.json["deleted"] is True
+    assert rows_of(db, pid) == NOTHING
+    assert page.get("/api/v1/profiles").json["profiles"] == []
+    gone = delete(token=TOKEN)
+    assert gone.status_code == 404 and gone.json["error"]["code"] == "profile_not_found"
+    assert TOKEN not in ok.get_data(as_text=True) and TOKEN not in gone.get_data(as_text=True)
+
+
+def test_signing_up_again_after_deleting_starts_with_an_empty_account(app, client, tmp_path):
+    db = tmp_path / "api.db"
+    pid, job = fill_account(app, client, db)
+    assert client.delete("/api/v1/account", json={"confirm": "DELETE"}).status_code == 200
+
+    fresh = sign_in(client).json["user"]
+    assert fresh["id"] != pid and fresh["github_login"] == "Arya920"
+    assert client.get("/api/v1/repos").json["repos"] == []
+    account = client.get("/api/v1/account").json
+    assert account["ai_keys"] == [] and account["github_token"]["stored"] == "saved"
+    assert client.get(f"/api/v1/reviews/{job['review_id']}").status_code == 404
+    assert app.config["PRAGENT_STORE"].cache_get("prompt-digest", fresh["id"]) is None
+    add_key(client)
+    assert {p["number"]: p for p in client.get(f"{BASE}/pulls").json["pulls"]}[1]["review"] is None
+    assert [p["id"] for p in client.get("/api/v1/profiles").json["profiles"]] == [fresh["id"]]
+    assert rows_of(db, pid) == NOTHING
+
+
+def test_deleting_one_account_never_touches_another(app, client, tmp_path):
+    db = tmp_path / "api.db"
+    arya, arya_job = fill_account(app, client, db)
+    priya_client = app.test_client()
+    sign_in(priya_client, name="Priya", token=TOKEN2)
+    add_key(priya_client)
+    priya, _ = fill_account(app, priya_client, db)
+    arya_before = rows_of(db, arya)
+
+    refused = priya_client.delete("/api/v1/account", json={"confirm": "DELETE", "profile_id": arya})
+    assert refused.status_code == 403 and refused.json["error"]["code"] == "forbidden"
+    assert rows_of(db, arya) == arya_before
+
+    assert priya_client.delete("/api/v1/account", json={"confirm": "DELETE"}).status_code == 200
+    assert rows_of(db, priya) == NOTHING and rows_of(db, arya) == arya_before
+    store = app.config["PRAGENT_STORE"]
+    assert store.cache_get("prompt-digest", arya) == {"text": f"answer for {arya}"}    # caches are per user
+    assert client.get(f"/api/v1/reviews/{arya_job['review_id']}").json["decision"]["decision"] == "approve"
+    assert [r["full_name"] for r in client.get("/api/v1/repos").json["repos"]] == ["Arya920/ticketdesk"]
+    assert app.config["PRAGENT_JOBS"].get(arya_job["job_id"]) is not None
+
+
+def test_a_failed_deletion_deletes_nothing_and_says_so(app, client, tmp_path, monkeypatch):
+    db = tmp_path / "api.db"
+    pid, _ = fill_account(app, client, db)
+    before = rows_of(db, pid)
+    store = app.config["PRAGENT_STORE"]
+
+    def fail_late(*a, **kw):          # fails after the other tables were already emptied in the transaction
+        raise sqlite3.OperationalError("disk I/O error")
+    monkeypatch.setattr(store, "_drop_orphan_repos", fail_late)
+    failed = client.delete("/api/v1/account", json={"confirm": "DELETE"})
+    assert failed.status_code == 503 and failed.json["error"]["code"] == "deletion_failed"
+    assert "Nothing was deleted" in failed.json["error"]["message"]
+    assert rows_of(db, pid) == before
+    assert client.get("/api/v1/session").json["user"]["id"] == pid        # still signed in, can try again
+
+    monkeypatch.undo()
+    assert client.delete("/api/v1/account", json={"confirm": "DELETE"}).status_code == 200
+    assert rows_of(db, pid) == NOTHING
+
+
+def test_a_deleted_account_stays_deleted_after_a_restart(settings, tmp_path, github_factory, apps):
+    db = tmp_path / "api.db"
+    apps.append(make_app(settings, tmp_path, github_factory))
+    first = apps[-1].test_client()
+    sign_in(first)
+    add_key(first)
+    pid, _ = fill_account(apps[-1], first, db)
+    assert first.delete("/api/v1/account", json={"confirm": "DELETE"}).status_code == 200
+
+    apps.append(make_app(settings, tmp_path, github_factory))              # a new process on the same database
+    restarted = apps[-1].test_client()
+    assert restarted.get("/api/v1/profiles").json["profiles"] == []
+    assert apps[-1].config["PRAGENT_STORE"].get_profile_by_login("Arya920") is None
+    assert rows_of(db, pid) == NOTHING
+    assert sign_in(restarted).json["user"]["id"] != pid
+
+
+def test_a_review_still_running_cannot_write_into_a_deleted_account(settings, tmp_path, github_factory, apps):
+    app = make_app(settings, tmp_path, github_factory, start_jobs=False)
+    apps.append(app)
+    c = app.test_client()
+    sign_in(c)
+    add_key(c)
+    queued = c.post(f"{BASE}/pulls/1/review", json={}).json
+    jobs = app.config["PRAGENT_JOBS"]
+    job = jobs._jobs[queued["job_id"]]
+    pid = job.owner
+    job.status = "running"                       # as if a worker had already picked it up
+    assert c.delete("/api/v1/account", json={"confirm": "DELETE"}).status_code == 200
+    assert job.cancel_requested is True and job.purge is True
+
+    jobs.run_job(job)                            # the worker carries on with what it already had
+    assert job.status == "cancelled" and job.review_id is None
+    assert jobs.get(queued["job_id"]) is None
+    assert rows_of(tmp_path / "api.db", pid) == NOTHING
 
 
 def test_without_an_encryption_key_nothing_can_be_saved(tmp_path, github_factory, apps):
