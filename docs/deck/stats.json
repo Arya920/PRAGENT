@@ -1,0 +1,52 @@
+{
+  "source": "TicketDesk: recorded GitHub data, fixture rules and scripted AI",
+  "cases": [
+    {
+      "pr": 1,
+      "verdict": "Changes needed",
+      "rule_lines": {
+        "SEC-003": 49,
+        "API-002": 48,
+        "TEST-001": 48,
+        "OBS-001": 50
+      },
+      "dropped": [
+        "duplicate",
+        "line_not_added"
+      ],
+      "rule_status": {
+        "SEC-003": "failed",
+        "API-002": "failed",
+        "TEST-001": "failed",
+        "OBS-001": "failed",
+        "SEC-002": "passed",
+        "ARCH-001": "passed",
+        "OBS-002": "passed",
+        "API-001": "passed",
+        "SEC-001": "not_applicable",
+        "ARCH-002": "not_applicable"
+      }
+    },
+    {
+      "pr": 2,
+      "verdict": "Needs your check",
+      "rule_lines": {},
+      "dropped": [
+        "quote_mismatch"
+      ],
+      "rule_status": {
+        "SEC-002": "uncertain",
+        "ARCH-001": "passed",
+        "OBS-002": "passed",
+        "SEC-003": "passed",
+        "API-001": "passed",
+        "API-002": "passed",
+        "TEST-001": "passed",
+        "OBS-001": "passed",
+        "SEC-001": "not_applicable",
+        "ARCH-002": "not_applicable"
+      }
+    }
+  ],
+  "skipped": 1
+}
